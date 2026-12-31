@@ -19,6 +19,7 @@ export function registerFailureDetectStage(
       const managed = ctx.pm.get(data.executionId)?.meta
       if (!managed || managed.lastInterruptAt) return
       const { entry } = data
+      if (entry.metadata?.subagent || entry.metadata?.notificationOnly) return
       const resultSubtype = entry.metadata?.resultSubtype
       const isResultError = typeof resultSubtype === 'string' && resultSubtype !== 'success'
       if (isResultError || entry.metadata?.isError === true) {

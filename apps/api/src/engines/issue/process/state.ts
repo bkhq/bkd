@@ -8,6 +8,10 @@ export function getActiveProcesses(ctx: EngineContext): ManagedProcess[] {
   return ctx.pm.getActive().map(e => e.meta)
 }
 
+export function isSuperseded(ctx: EngineContext, managed: ManagedProcess): boolean {
+  return !!managed.superseded || ctx.pm.getActiveInGroup(managed.issueId).some(e => e.id !== managed.executionId)
+}
+
 export function getActiveProcessForIssue(
   ctx: EngineContext,
   issueId: string,

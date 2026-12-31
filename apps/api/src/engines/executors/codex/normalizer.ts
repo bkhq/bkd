@@ -1,5 +1,6 @@
 import { classifyCommand } from '@/engines/logs'
 import type { NormalizedLogEntry, ToolAction } from '@/engines/types'
+import { CodexTurnTracker } from './turn-tracker'
 
 // ---------- Types for Codex event protocol ----------
 
@@ -20,6 +21,7 @@ import type { NormalizedLogEntry, ToolAction } from '@/engines/types'
  * Stateful Codex log normalizer for the app-server v2 JSON-RPC protocol.
  */
 export class CodexLogNormalizer {
+  private readonly turns = new CodexTurnTracker()
   private assistantText = ''
   private thinkingText = ''
   /**
@@ -61,7 +63,7 @@ export class CodexLogNormalizer {
     }
 
     // -- No method field — not a notification we handle --
-    if (!method) return null
+    if (!method || !this.turns.accept(method, (data.params ?? {}) as Record<string, unknown>)) return null
 
     // -- Standard v2 JSON-RPC notifications (primary path for app-server) --
     switch (method) {
@@ -212,6 +214,7 @@ export class CodexLogNormalizer {
     // Extract session ID from thread/start or thread/fork responses
     const result = data.result as Record<string, unknown> | undefined
     if (!result) return null
+    this.turns.response(result)
     const thread = result.thread as Record<string, unknown> | undefined
     if (thread?.id) {
       const model = (result.model as string) ?? ''
@@ -873,6 +876,14 @@ export class CodexLogNormalizer {
   ): NormalizedLogEntry | null {
     const params = (data.params ?? {}) as Record<string, unknown>
     const status = threadStatusType(params.status)
+    if (status === 'active') {
+      return {
+        entryType: 'system-message',
+        content: '',
+        timestamp: now,
+        metadata: { subtype: 'thread_active', threadId: params.threadId },
+      }
+    }
     if (status === 'systemError') {
       return {
         entryType: 'error-message',

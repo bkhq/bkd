@@ -421,7 +421,7 @@ describe('ClaudeLogNormalizer', () => {
       expect(next[0]!.metadata?.costUsd).toBe(0.02)
     })
 
-    test('empty task-notification result completes the turn without a chat line', () => {
+    test('empty task-notification results retain accounting without ending main work', () => {
       const normalizer = new ClaudeLogNormalizer()
       parseAll(normalizer, result({ num_turns: 1, duration_ms: 1790, total_cost_usd: 0.0105 }))
       const entries = parseAll(
@@ -437,6 +437,7 @@ describe('ClaudeLogNormalizer', () => {
       expect(entries).toHaveLength(1)
       expect(entries[0]!.content).toBe('')
       expect(entries[0]!.metadata?.turnCompleted).toBe(true)
+      expect(entries[0]!.metadata?.notificationOnly).toBe(true)
       expect(entries[0]!.metadata?.costUsd).toBe(0)
     })
   })
@@ -1008,7 +1009,13 @@ describe('ClaudeLogNormalizer', () => {
       expect(entries[0]!.metadata?.hookName).toBe('pre-commit')
     })
 
-    test('session_state_changed with state=idle marks turn completed', () => {
+    test('ambient tasks do not delay review', () => {
+      const tasks = [{ task_id: 'ambient', ambient: true }, { task_id: 'user' }]
+      const event = normalizer.parse(line({ type: 'system', subtype: 'background_tasks_changed', tasks }))
+      expect(event).toMatchObject({ metadata: { backgroundTasks: ['user'] } })
+    })
+
+    test('session_state_changed with state=idle is distinct from a result', () => {
       const entries = parseAll(
         normalizer,
         line({
@@ -1020,11 +1027,11 @@ describe('ClaudeLogNormalizer', () => {
       )
       expect(entries).toHaveLength(1)
       expect(entries[0]!.entryType).toBe('system-message')
-      expect(entries[0]!.metadata?.turnCompleted).toBe(true)
+      expect(entries[0]!.metadata?.turnCompleted).toBeUndefined()
       expect(entries[0]!.metadata?.state).toBe('idle')
     })
 
-    test('session_state_changed with non-idle state is suppressed', () => {
+    test('session_state_changed carries active and waiting states', () => {
       const running = normalizer.parse(
         line({
           type: 'system',
@@ -1032,7 +1039,7 @@ describe('ClaudeLogNormalizer', () => {
           state: 'running',
         }),
       )
-      expect(running).toBeNull()
+      expect(running).toMatchObject({ metadata: { state: 'running' } })
 
       const awaiting = normalizer.parse(
         line({
@@ -1041,7 +1048,7 @@ describe('ClaudeLogNormalizer', () => {
           state: 'requires_action',
         }),
       )
-      expect(awaiting).toBeNull()
+      expect(awaiting).toMatchObject({ metadata: { state: 'requires_action' } })
     })
   })
 

@@ -88,6 +88,7 @@ export class ClaudeLogNormalizer {
   /** Last assistant message text (used to deduplicate result.result text). */
   private lastAssistantMessage: string | undefined
   private lastTotalCostUsd = 0
+  private lastResultIndex = -1
 
   parse(rawLine: string): NormalizedLogEntry | NormalizedLogEntry[] | null {
     let data: ClaudeJson
@@ -112,6 +113,12 @@ export class ClaudeLogNormalizer {
       case 'tool_result':
         return this.parseToolResult(data)
       case 'result':
+        // The CLI numbers delivered results per run, including queued turns.
+        // Drop a replay before it can count usage or close a newer turn.
+        if (!data.parent_tool_use_id && typeof data.result_index === 'number') {
+          if (data.result_index <= this.lastResultIndex) return null
+          this.lastResultIndex = data.result_index
+        }
         return this.parseResult(data)
       case 'error':
         return this.parseError(data)
@@ -140,6 +147,11 @@ export class ClaudeLogNormalizer {
   // ---------- System ----------
 
   private parseSystem(data: ClaudeSystem): NormalizedLogEntry | null {
+    // A forwarded child cannot restart the main session or drain its tasks.
+    if (data.parent_tool_use_id && (data.subtype === 'init'
+      || data.subtype === 'session_state_changed' || data.subtype === 'background_tasks_changed')) {
+      return null
+    }
     switch (data.subtype) {
       case 'init':
         return {
@@ -212,6 +224,7 @@ export class ClaudeLogNormalizer {
           },
         }
       case 'background_tasks_changed':
+        if (!Array.isArray(data.tasks)) return null
         // The authoritative live set of background tasks: the CLI re-sends the
         // full list on every change and an empty list once it drains. Carries
         // no user-facing text — settlement reads it, the chat never shows it.
@@ -221,7 +234,8 @@ export class ClaudeLogNormalizer {
           timestamp: data.timestamp,
           metadata: {
             subtype: data.subtype,
-            backgroundTasks: (data.tasks ?? [])
+            backgroundTasks: data.tasks
+              .filter(t => t && !t.ambient)
               .map(t => t.task_id)
               .filter((id): id is string => typeof id === 'string'),
           },
@@ -230,11 +244,7 @@ export class ClaudeLogNormalizer {
         // Suppress — no user-facing value
         return null
       case 'session_state_changed':
-        // SDK marks `state === 'idle'` as the authoritative turn-over signal
-        // (fires after heldBackResult flushes and the bg-agent loop exits).
-        // Surface it as turn-completion so sessions that never receive a
-        // `type: 'result'` still settle. running/requires_action are noise.
-        if (data.state !== 'idle') return null
+        if (data.state !== 'idle' && data.state !== 'running' && data.state !== 'requires_action') return null
         return {
           entryType: 'system-message',
           content: '',
@@ -242,7 +252,6 @@ export class ClaudeLogNormalizer {
           metadata: {
             subtype: data.subtype,
             state: data.state,
-            turnCompleted: true,
             sessionId: data.session_id,
           },
         }
@@ -806,6 +815,9 @@ export class ClaudeLogNormalizer {
       metadata: {
         source: 'result',
         turnCompleted: true,
+        ...(data.parent_tool_use_id && { subagent: { toolCallId: data.parent_tool_use_id } }),
+        ...(isEmptyNotification && { notificationOnly: true }),
+        ...(data.queued_turn_count != null && { queuedTurnCount: data.queued_turn_count }),
         resultSubtype: data.subtype,
         isError: isLogicalError,
         errorKind,

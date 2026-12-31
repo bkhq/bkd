@@ -29,6 +29,7 @@ export interface ClaudeTaskUsage {
 export interface ClaudeSystem {
   type: 'system'
   subtype?: string
+  parent_tool_use_id?: string | null
   // Subagent lifecycle telemetry (task_started / task_progress / task_notification)
   task_id?: string
   tool_use_id?: string
@@ -37,7 +38,7 @@ export interface ClaudeSystem {
   last_tool_name?: string
   summary?: string
   // background_tasks_changed carries the full live task list on every change
-  tasks?: Array<{ task_id?: string, task_type?: string, description?: string }>
+  tasks?: Array<{ task_id?: string, task_type?: string, description?: string, ambient?: boolean }>
   usage?: ClaudeTaskUsage
   session_id?: string
   cwd?: string
@@ -45,8 +46,7 @@ export interface ClaudeSystem {
   tools?: unknown[]
   apiKeySource?: string
   status?: string
-  // session_state_changed carries the authoritative turn-over signal
-  // ('idle' after the bg-agent do-while exits).
+  // The idle state and result can arrive in either order.
   state?: 'idle' | 'running' | 'requires_action' | string
   slash_commands?: string[]
   plugins?: Array<{ name: string, path: string }>
@@ -146,6 +146,8 @@ export interface ClaudeResult {
   /** What started this result; `null` for the user's own prompt. */
   origin?: { kind?: string } | null
   result_index?: number
+  queued_turn_count?: number
+  parent_tool_use_id?: string | null
   /** Modern CLI field, cumulative for the process; `cost_usd` is the legacy per-turn variant. */
   total_cost_usd?: number
   cost_usd?: number

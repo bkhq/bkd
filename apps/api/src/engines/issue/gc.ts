@@ -142,7 +142,10 @@ export function gcSweep(ctx: EngineContext): void {
             },
             'idle_timeout_terminate',
           )
-          terminateAndSettle(ctx, entry.id, managed, 'completed')
+          // A reusable process can outlive its final done event by 30 min.
+          // The exit monitor handles cleanup without moving the board again.
+          if (managed.turnSettled) ctx.pm.forceKill(entry.id)
+          else terminateAndSettle(ctx, entry.id, managed, 'completed')
           cleaned++
           continue
         }
@@ -186,11 +189,9 @@ export function gcSweep(ctx: EngineContext): void {
         continue
       }
 
-      // `turn/interrupt` ends a Codex turn, so the probe that is harmless for
-      // Claude would settle a live Codex turn as failed. Codex gets no probe:
-      // a dead process is terminated at the first silence check, a live one
-      // only after the long cap.
-      if (managed.engineType === 'codex') {
+      // An interrupt ends a live turn on both bidirectional protocols.
+      // Check process liveness until the long silence limit instead.
+      if (managed.engineType === 'codex' || managed.engineType === 'claude-code') {
         if (managed.turnInFlight) {
           const silenceMs = now - managed.lastActivityAt.getTime()
           if (silenceMs > STREAM_STALL_TIMEOUT_MS) {
@@ -199,17 +200,19 @@ export function gcSweep(ctx: EngineContext): void {
             const alive = isProcessAlive(pid, sp)
             if (!alive || silenceMs > KEEPALIVE_STALL_TIMEOUT_MS) {
               const stallMinutes = Math.round(silenceMs / 60000)
+              const engine = managed.engineType === 'codex' ? 'Codex' : 'Claude'
+              const event = managed.engineType === 'codex' ? 'codex_stall_terminate' : 'claude_stall_terminate'
               logger.warn(
                 { issueId: managed.issueId, executionId: managed.executionId, stallMinutes, pid, alive },
-                'codex_stall_terminate',
+                event,
               )
               emitDiagnosticLog(
                 managed.issueId,
                 managed.executionId,
                 alive
-                  ? `[BKD] Codex silent for ${stallMinutes}min with no output — terminating (pid=${pid})`
-                  : `[BKD] Codex process dead (silent ${stallMinutes}min, pid=${pid})`,
-                { event: alive ? 'codex_stall_terminate' : 'stall_process_dead', stallMinutes, pid },
+                  ? `[BKD] ${engine} silent for ${stallMinutes}min with no output — terminating (pid=${pid})`
+                  : `[BKD] ${engine} process dead (silent ${stallMinutes}min, pid=${pid})`,
+                { event: alive ? event : 'stall_process_dead', stallMinutes, pid },
               )
               terminateAndSettle(ctx, entry.id, managed, 'failed')
               cleaned++
@@ -303,8 +306,6 @@ export function gcSweep(ctx: EngineContext): void {
           )
           // Send interrupt to probe process responsiveness. The CLI had
           // STALL_LIVENESS_GRACE_MS to recover on its own — now we intervene.
-          // Fire-and-forget: use Promise.resolve() to normalize void | Promise<void>
-          // since Codex's implementation is genuinely async while Claude's is sync.
           void Promise.resolve(managed.process.protocolHandler?.interrupt()).catch(
             (err: unknown) => {
               logger.warn(

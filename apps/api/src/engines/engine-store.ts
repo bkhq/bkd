@@ -101,7 +101,7 @@ export async function updateIssueSession(
  * Uses a single atomic UPDATE with all conditions in the WHERE clause
  * to avoid TOCTOU race conditions.
  */
-export async function autoMoveToReview(issueId: string): Promise<boolean> {
+export async function autoMoveToReview(issueId: string, expectedStatus?: string): Promise<boolean> {
   const [updated] = await db
     .update(issuesTable)
     .set({ statusId: 'review', statusUpdatedAt: new Date() })
@@ -110,6 +110,7 @@ export async function autoMoveToReview(issueId: string): Promise<boolean> {
         eq(issuesTable.id, issueId),
         eq(issuesTable.isDeleted, 0),
         notInArray(issuesTable.statusId, ['done', 'review', 'todo']),
+        expectedStatus ? eq(issuesTable.sessionStatus, expectedStatus) : undefined,
       ),
     )
     .returning()

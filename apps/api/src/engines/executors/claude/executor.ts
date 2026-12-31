@@ -500,6 +500,7 @@ export class ClaudeCodeExecutor implements EngineExecutor {
       .param('--include-partial-messages')
       .param('--input-format', 'stream-json')
       .param('--permission-prompt-tool', 'stdio')
+      .env('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS', '1')
       .env('NPM_CONFIG_LOGLEVEL', 'error')
       .cwd(options.workingDir)
 

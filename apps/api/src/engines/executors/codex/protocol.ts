@@ -1,5 +1,6 @@
 import type { StdinWriter } from '@/engines/spawn'
 import { logger } from '@/logger'
+import { CodexTurnTracker } from './turn-tracker'
 
 const MAX_IO_LOG_CHARS = 1200
 const IO_LOG_ENABLED = (process.env.LOG_EXECUTOR_IO ?? '1') !== '0'
@@ -50,6 +51,7 @@ const SERVER_REQUEST_RESPONSES: Record<
 export const INITIALIZE_CAPABILITIES = { experimentalApi: true } as const
 
 interface PendingRequest {
+  method: string
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
@@ -148,8 +150,7 @@ export class CodexProtocolHandler {
   private notificationController: ReadableStreamDefaultController<Uint8Array> | undefined
   private nextId = 1
   private closed = false
-  private _threadId: string | undefined
-  private _turnId: string | undefined
+  private readonly turns = new CodexTurnTracker()
 
   constructor(
     stdin: StdinWriter,
@@ -171,11 +172,11 @@ export class CodexProtocolHandler {
   }
 
   get threadId(): string | undefined {
-    return this._threadId
+    return this.turns.threadId
   }
 
   get turnId(): string | undefined {
-    return this._turnId
+    return this.turns.turnId
   }
 
   /** Perform the full initialize handshake (call once after process starts). */
@@ -228,7 +229,7 @@ export class CodexProtocolHandler {
       throw new Error('thread/start response missing thread.id')
     }
 
-    this._threadId = threadId
+    this.turns.threadId = threadId
     logger.info({ threadId, model: result?.model }, 'codex_protocol_thread_started')
     return { threadId, model: result?.model }
   }
@@ -256,7 +257,7 @@ export class CodexProtocolHandler {
       throw new Error('thread/fork response missing thread.id')
     }
 
-    this._threadId = threadId
+    this.turns.threadId = threadId
     logger.info(
       { threadId, forkedFrom: params.threadId, model: result?.model },
       'codex_protocol_thread_forked',
@@ -276,12 +277,12 @@ export class CodexProtocolHandler {
   async resumeThread(threadId: string, params: ThreadStartParams = {}): Promise<void> {
     // BKD never reads the hydrated history; full hydration is deprecated and
     // the app-server warns about it on every resume.
+    this.turns.threadId = threadId
     await this.sendRequest('thread/resume', {
       ...threadParamsToRpc(params),
       threadId,
       excludeTurns: true,
     })
-    this._threadId = threadId
     logger.info(
       { threadId, model: params.model, sandbox: params.sandbox },
       'codex_protocol_thread_resumed',
@@ -292,15 +293,13 @@ export class CodexProtocolHandler {
    * Start a turn (send user prompt), returns the turn ID.
    */
   async startTurn(threadId: string, prompt: string): Promise<string> {
+    this.turns.threadId ??= threadId
     const result = (await this.sendRequest('turn/start', {
       threadId,
       input: [{ type: 'text', text: prompt }],
     })) as { turn?: { id?: string }, turnId?: string }
 
     const turnId = result?.turn?.id ?? result?.turnId
-    if (turnId) {
-      this._turnId = turnId
-    }
 
     logger.info({ threadId, turnId }, 'codex_protocol_turn_started')
     return turnId ?? ''
@@ -319,10 +318,10 @@ export class CodexProtocolHandler {
    * Starts a new turn on the existing thread.
    */
   async sendUserMessage(prompt: string): Promise<string> {
-    if (!this._threadId) {
+    if (!this.turns.threadId) {
       throw new Error('Cannot send message: no active thread')
     }
-    return this.startTurn(this._threadId, prompt)
+    return this.startTurn(this.turns.threadId, prompt)
   }
 
   /** Close stdin, reject all pending requests, close notification stream. */
@@ -411,7 +410,7 @@ export class CodexProtocolHandler {
         break
 
       case 'notification':
-        this.trackNotification(msg as unknown as JsonRpcNotification)
+        if (!this.acceptNotification(msg as unknown as JsonRpcNotification)) return
         try {
           this.notificationController?.enqueue(this.encoder.encode(`${line}\n`))
         } catch {
@@ -439,7 +438,7 @@ export class CodexProtocolHandler {
         reject(new Error(`JSON-RPC timeout waiting for response to ${method} (id=${id})`))
       }, this.requestTimeout)
 
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { method, resolve, reject, timer })
       this.writeJson({ id, method, params })
     })
   }
@@ -479,6 +478,11 @@ export class CodexProtocolHandler {
       pending.reject(new Error(errMsg))
     } else {
       logger.debug({ id: response.id }, 'codex_protocol_rpc_response')
+      // A completion can follow its start response in the same stdout chunk,
+      // before the awaiting startTurn() gets to run.
+      if (pending.method === 'turn/start' || pending.method === 'thread/start' || pending.method === 'thread/fork') {
+        this.turns.response(response.result as Record<string, unknown> | undefined)
+      }
       pending.resolve(response.result)
 
       // Push matched responses through for downstream session ID / model extraction
@@ -512,8 +516,7 @@ export class CodexProtocolHandler {
     })
   }
 
-  /** Track state from known notifications (e.g. turn IDs). */
-  private trackNotification(notification: JsonRpcNotification): void {
+  private acceptNotification(notification: JsonRpcNotification): boolean {
     const { method, params } = notification
 
     if (method === 'deprecationNotice') {
@@ -523,28 +526,7 @@ export class CodexProtocolHandler {
       )
     }
 
-    if (method === 'turn/completed') {
-      logger.debug({ turnId: this._turnId }, 'codex_protocol_turn_completed')
-      this._turnId = undefined
-    }
-
-    if (method === 'turn/started' && params) {
-      const p = params as { turn?: { id?: string }, turnId?: string }
-      const turnId = p.turn?.id ?? p.turnId
-      if (turnId) {
-        this._turnId = turnId
-      }
-    }
-
-    if (method === 'thread/started' && params) {
-      const thread = (params as Record<string, unknown>).thread as
-        | Record<string, unknown> |
-        undefined
-      const threadId = thread?.id as string | undefined
-      if (threadId && !this._threadId) {
-        this._threadId = threadId
-      }
-    }
+    return this.turns.accept(method, params ?? {})
   }
 
   /** Serialize data as JSON and write to stdin. */

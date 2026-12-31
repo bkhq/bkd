@@ -5,7 +5,7 @@ import { spawnFollowUpProcess } from '@/engines/issue/lifecycle/spawn'
 import { cancel } from '@/engines/issue/process/cancel'
 import { withIssueLock } from '@/engines/issue/process/lock'
 import { getActiveProcessForIssue } from '@/engines/issue/process/state'
-import { dispatch } from '@/engines/issue/state'
+import { dispatch, markSuperseded } from '@/engines/issue/state'
 import { sendInputToRunningProcess } from '@/engines/issue/user-message'
 import { getPidFromManaged } from '@/engines/issue/utils/pid'
 import type { PermissionPolicy } from '@/engines/types'
@@ -167,7 +167,7 @@ export async function followUpIssue(
     if (active && staleIdle) {
       logger.debug({ issueId, executionId: active.executionId }, 'issue_followup_replace_stale_process')
       await ctx.pm.terminate(active.executionId, () => {
-        active.finishedAt = new Date()
+        markSuperseded(active)
         active.process.subprocess.kill()
       })
     }

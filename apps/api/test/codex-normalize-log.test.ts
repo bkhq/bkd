@@ -347,12 +347,12 @@ describe('CodexExecutor.normalizeLog', () => {
       expect(entry!.content).toBe('Thread error: connection lost')
     })
 
-    test('thread/status/changed with object active status returns null', () => {
+    test('thread/status/changed exposes active waits to the lifecycle', () => {
       const entry = normalize('thread/status/changed', {
         threadId: 't1',
         status: { type: 'active', activeFlags: ['waitingOnApproval'] },
       })
-      expect(entry).toBeNull()
+      expect(entry?.metadata?.subtype).toBe('thread_active')
     })
   })
 
@@ -710,6 +710,7 @@ describe('CodexLogNormalizer token usage (stateful)', () => {
 
   test('turn/completed carries per-turn token deltas accumulated from tokenUsage totals', () => {
     const n = executor.createNormalizer()
+    feed(n, 'turn/started', { threadId: 't1', turn: { id: 'turn1' } })
     // First update of the turn: baseline = total - last (thread history)
     feed(n, 'thread/tokenUsage/updated', {
       threadId: 't1',
@@ -731,6 +732,9 @@ describe('CodexLogNormalizer token usage (stateful)', () => {
       },
     })
 
+    // Foreign and stale completions must not reset the current token delta.
+    expect(feed(n, 'turn/completed', { threadId: 'child', turn: { id: 'turn1' } })).toBeNull()
+    expect(feed(n, 'turn/completed', { threadId: 't1', turn: { id: 'previous' } })).toBeNull()
     const done = feed(n, 'turn/completed', {
       threadId: 't1',
       turn: { id: 'turn1', status: 'completed', items: [] },

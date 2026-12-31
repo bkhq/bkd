@@ -1,6 +1,27 @@
 import type { ManagedProcess } from '@/engines/issue/types'
 import type { ManagedAction } from './actions'
 
+export function clearTurnWait(managed: ManagedProcess): void {
+  if (managed.idleFallbackTimer) clearTimeout(managed.idleFallbackTimer)
+  if (managed.bgDrainTimer) clearTimeout(managed.bgDrainTimer)
+  managed.idleFallbackTimer = undefined
+  managed.bgDrainTimer = undefined
+  managed.settleHeldAt = undefined
+}
+
+function cancelSettlement(managed: ManagedProcess): void {
+  if (managed.settleTimer) clearTimeout(managed.settleTimer)
+  managed.settleTimer = undefined
+  managed.settlement = undefined
+  clearTurnWait(managed)
+}
+
+/** Stop handling turn signals before terminating a process for replacement. */
+export function markSuperseded(managed: ManagedProcess): void {
+  managed.superseded = true
+  dispatch(managed, { type: 'MARK_CANCELLED' })
+}
+
 // ManagedProcess is intentionally mutated in-place. The ProcessManager uses
 // identity-based lookups (ctx.pm.get(id)?.meta) so creating copies would
 // break reference equality across all consumers. This is a known exception
@@ -18,22 +39,13 @@ export function dispatch(managed: ManagedProcess, action: ManagedAction): void {
       managed.cancelEscalationId = undefined // Invalidate stale cancel escalation
       managed.stallDetectedAt = undefined
       managed.stallProbeAt = undefined
-      // Cancel any pending settle timer — a new turn started before the
-      // grace period expired, so the issue should stay in 'working'.
-      if (managed.settleTimer) {
-        clearTimeout(managed.settleTimer)
-        managed.settleTimer = undefined
-        managed.settleTimerStatus = undefined
-      }
-      // A withheld completion belongs to the turn that just ended — the new
-      // turn produces its own.
-      if (managed.bgHoldTimer) clearTimeout(managed.bgHoldTimer)
-      if (managed.bgDrainTimer) clearTimeout(managed.bgDrainTimer)
-      managed.bgHoldTimer = undefined
-      managed.bgDrainTimer = undefined
-      managed.settleHeldAt = undefined
+      cancelSettlement(managed)
+      managed.lastIdleAt = undefined
+      managed.claudeState = undefined
+      managed.autoMovedToReview = false
       break
     case 'TURN_COMPLETED':
+      clearTurnWait(managed)
       managed.turnInFlight = false
       managed.queueCancelRequested = false
       managed.turnSettled = true
@@ -56,6 +68,7 @@ export function dispatch(managed: ManagedProcess, action: ManagedAction): void {
       managed.pendingInputs = []
       break
     case 'MARK_CANCELLED':
+      cancelSettlement(managed)
       managed.state = 'cancelled'
       managed.finishedAt = action.finishedAt ?? new Date()
       break

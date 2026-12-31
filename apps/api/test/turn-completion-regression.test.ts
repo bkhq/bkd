@@ -7,21 +7,31 @@ import {
   issues as issuesTable,
   projects as projectsTable,
 } from '@/db/schema'
+import { ClaudeLogNormalizer } from '@/engines/executors/claude'
+import { CodexLogNormalizer } from '@/engines/executors/codex'
 import type { EngineContext } from '@/engines/issue/context'
+import { monitorCompletion } from '@/engines/issue/lifecycle/completion-monitor'
 import {
+  flushSettleTimer,
   handleBackgroundTasks,
   handleTurnCompleted,
   handleTurnRestarted,
+  makeStreamHooks,
   releaseBackgroundHold,
 } from '@/engines/issue/lifecycle/turn-completion'
+import { registerFailureDetectStage } from '@/engines/issue/pipeline/failure-detect'
+import { killExistingSubprocessForIssue } from '@/engines/issue/process/guards'
+import { dispatch } from '@/engines/issue/state'
 import { ExecutionStore } from '@/engines/issue/store/execution-store'
 import {
   isTurnCompletionEntry,
   isTurnRestartEntry,
   readBackgroundTaskIds,
 } from '@/engines/issue/streams/classification'
+import { consumeStream } from '@/engines/issue/streams/consumer'
 import type { ManagedProcess } from '@/engines/issue/types'
 import type { NormalizedLogEntry } from '@/engines/types'
+import { appEvents } from '@/events'
 import { waitFor } from './helpers'
 import './setup'
 
@@ -38,7 +48,7 @@ beforeAll(async () => {
   projectId = p!.id
 })
 
-async function createWorkingIssue(title: string) {
+async function createWorkingIssue(title: string, engineType = 'codex') {
   const [maxRow] = await db.select({ maxNum: db.$count(issuesTable) }).from(issuesTable)
   const issueNumber = (maxRow?.maxNum ?? 0) + 1
 
@@ -49,7 +59,7 @@ async function createWorkingIssue(title: string) {
       statusId: 'working',
       issueNumber,
       title,
-      engineType: 'codex',
+      engineType,
       sessionStatus: 'running',
       prompt: title,
       externalSessionId: `sess-${Date.now()}`,
@@ -106,8 +116,11 @@ function makeCtx(
   return {
     pm: {
       get: (id: string) => (id === executionId ? ({ meta: managed } as any) : undefined),
-      getActive: () => [],
+      getActiveInGroup: () => [],
+      markCompleted: () => {},
+      markFailed: () => {},
     } as any,
+    startsInFlight: new Map(),
     issueOpLocks: new Map(),
     entryCounters: new Map(),
     turnIndexes: new Map(),
@@ -238,7 +251,7 @@ describe('background task settlement hold', () => {
     expect(managed.settleHeldAt).toBeUndefined()
   })
 
-  test('settles anyway once the hold is released with tasks still live', async () => {
+  test('a timeout cannot declare success while the background task is live', async () => {
     const issue = await createWorkingIssue(`bg-cap-${Date.now()}`)
     const executionId = `exec-bgcap-${Date.now()}`
     const managed = makeManaged(executionId, issue.id)
@@ -251,8 +264,13 @@ describe('background task settlement hold', () => {
 
     releaseBackgroundHold(ctx, issue.id, executionId)
 
-    await waitFor(async () => (await statusOf(issue.id))?.statusId === 'review', 8000)
-    expect(managed.backgroundTasks.size).toBe(0)
+    expect(managed.turnInFlight).toBe(true)
+    expect(managed.backgroundTasks.has('never-finishes')).toBe(true)
+    handleBackgroundTasks(ctx, issue.id, executionId, [])
+    releaseBackgroundHold(ctx, issue.id, executionId)
+    await waitFor(async () => !!managed.settleTimer, 1000)
+    flushSettleTimer(ctx, managed)
+    await waitFor(async () => (await statusOf(issue.id))?.statusId === 'review', 1000)
   })
 })
 
@@ -276,5 +294,265 @@ describe('turn reopen', () => {
     expect(managed.turnSettled).toBe(false)
     expect(managed.turnInFlight).toBe(true)
     expect(managed.autoMovedToReview).toBe(false)
+  })
+})
+
+async function replay(engine: 'claude-code' | 'codex') {
+  const { id } = await createWorkingIssue(engine, engine)
+  const managed = makeManaged(`replay-${id}`, id)
+  managed.engineType = engine
+  const ctx = makeCtx(managed.executionId, managed)
+  const parser = engine === 'codex' ? new CodexLogNormalizer() : new ClaudeLogNormalizer()
+  const hooks = makeStreamHooks(ctx, id, managed.executionId)
+  let onEntry: (entry: NormalizedLogEntry) => void
+  registerFailureDetectStage(ctx, (callback) => {
+    onEntry = entry => callback({ issueId: id, executionId: managed.executionId, entry, streaming: false })
+    return () => {}
+  })
+  const feed = async (...frames: unknown[]) => {
+    const raw = frames.map(frame => JSON.stringify(frame)).join('\n')
+    await consumeStream(managed.executionId, id, new Response(raw).body!, line => parser.parse(line), {
+      ...hooks,
+      getManaged: () => managed,
+      getTurnIndex: () => 0,
+      onEntry,
+      onStreamError: (err) => {
+        throw err
+      },
+    })
+    await Bun.sleep(0)
+  }
+  const checkRunning = async () => {
+    expect(managed.turnInFlight).toBe(true)
+    expect(managed.settleTimer).toBeUndefined()
+    expect(await statusOf(id)).toEqual({ statusId: 'working', sessionStatus: 'running' })
+  }
+  const finish = async () => {
+    await waitFor(async () => !!managed.settleTimer, 1000)
+    flushSettleTimer(ctx, managed)
+    await waitFor(async () => (await statusOf(id))?.statusId === 'review', 1000)
+  }
+  return { id, ctx, managed, feed, checkRunning, finish }
+}
+
+const claudeState = (state: string) => ({ type: 'system', subtype: 'session_state_changed', state })
+const result = { type: 'result', subtype: 'success', num_turns: 1 }
+const init = { type: 'system', subtype: 'init' }
+const tasks = (...ids: string[]) => ({
+  type: 'system',
+  subtype: 'background_tasks_changed',
+  tasks: ids.map(task_id => ({ task_id })),
+})
+
+describe('automatic turn continuation', () => {
+  test('Claude continuation outlives both timers without premature review or done', async () => {
+    const { id, managed, feed, checkRunning, finish } = await replay('claude-code')
+    const done: string[] = []
+    const off = appEvents.on('done', (event) => {
+      if (event.issueId === id) done.push(event.finalStatus)
+    })
+    try {
+      const fixture = await Bun.file(`${import.meta.dir}/fixtures/claude-background-tasks.jsonl`).text()
+      const frames = fixture.trim().split('\n').map(line => JSON.parse(line))
+      await feed(...frames.slice(0, -1))
+      await Bun.sleep(6200)
+      await checkRunning()
+      expect(managed.settleHeldAt).toBeUndefined()
+      expect(managed.bgDrainTimer).toBeUndefined()
+      expect(done).toEqual([])
+      await feed(frames.at(-1))
+      await finish()
+      expect(done).toEqual(['completed'])
+    } finally {
+      off()
+    }
+  }, 10_000)
+
+  test('Claude activity invalidates a held completion before or after drain', async () => {
+    const { managed, feed, checkRunning, finish } = await replay('claude-code')
+    await feed(claudeState('running'), init, tasks('bg'), result, claudeState('idle'))
+    expect(managed.settleHeldAt).toBeDefined()
+    await feed(claudeState('running'), init, tasks(), claudeState('requires_action'))
+    await checkRunning()
+    expect(managed.settleHeldAt).toBeUndefined()
+    expect(managed.bgDrainTimer).toBeUndefined()
+    await feed(claudeState('running'), result)
+    await checkRunning()
+    await feed(claudeState('idle'), claudeState('idle'))
+    await finish()
+  })
+
+  test('Claude ignores late idle after a queued input and preserves BKD pending rows', async () => {
+    const { id, ctx, managed, feed, checkRunning } = await replay('claude-code')
+    const sent: string[] = []
+    ctx.followUpIssue = async (_, prompt) => {
+      sent.push(prompt)
+      dispatch(managed, { type: 'START_TURN' })
+      return { executionId: managed.executionId }
+    }
+    await insertPendingMessage(id, 'queued in BKD')
+    await feed(init, { ...result, queued_turn_count: 2 }, claudeState('idle'))
+    await checkRunning()
+    expect(await getPendingMessages(id)).toHaveLength(1)
+    await feed(claudeState('running'), init, { ...result, num_turns: 0, origin: { kind: 'task-notification' } })
+    await checkRunning()
+    expect(sent).toEqual([])
+    await feed(claudeState('idle'), result)
+    await waitFor(async () => sent.length > 0, 1000)
+    expect(sent).toEqual(['queued in BKD'])
+    expect(await getPendingMessages(id)).toHaveLength(0)
+    expect(managed.settleTimer).toBeUndefined()
+  })
+
+  test('a repeated numbered Claude result cannot end the next turn', async () => {
+    const { feed, checkRunning, finish } = await replay('claude-code')
+    await feed(init, { ...result, result_index: 0 }, init, { ...result, result_index: 0 })
+    await checkRunning()
+    await feed({ ...result, result_index: 1 })
+    await finish()
+  })
+
+  test('a real result takes precedence over the idle fallback while tasks drain', async () => {
+    const { feed, managed, checkRunning, finish } = await replay('claude-code')
+    await feed(claudeState('running'), init, tasks('bg'), claudeState('idle'), result, tasks())
+    await checkRunning()
+    expect(managed.idleFallbackTimer).toBeUndefined()
+    expect(managed.bgDrainTimer).toBeDefined()
+    await feed(init, result)
+    await finish()
+  })
+
+  test('a clean exit after a held result flushes pending messages even without idle', async () => {
+    const { id, ctx, managed, feed } = await replay('claude-code')
+    const sent: string[] = []
+    ctx.followUpIssue = async (_, prompt) => {
+      sent.push(prompt)
+      return { executionId: 'replacement' }
+    }
+    await insertPendingMessage(id, 'on exit')
+    await feed(claudeState('running'), init, result)
+    expect(managed.settleHeldAt).toBeDefined()
+    monitorCompletion(ctx, managed.executionId, id, 'claude-code', false)
+    await waitFor(async () => sent.length > 0, 1000)
+    expect(sent).toEqual(['on exit'])
+    expect(managed.settleHeldAt).toBeUndefined()
+    expect(managed.settleTimer).toBeUndefined()
+    expect((await statusOf(id))?.statusId).toBe('working')
+  })
+
+  test('replacing a process cancels its pending review even before the next process registers', async () => {
+    const { ctx, id, managed, feed } = await replay('codex')
+    ctx.pm.terminateGroup = async (_, callback) => {
+      callback?.({ meta: managed, id: managed.executionId } as any)
+    }
+    await feed({ method: 'turn/completed', params: { turn: { id: 'a', status: 'completed' } } })
+    await waitFor(async () => !!managed.settleTimer, 1000)
+    await killExistingSubprocessForIssue(ctx, id)
+    monitorCompletion(ctx, managed.executionId, id, 'codex', false)
+    await Bun.sleep(10)
+    expect(managed.settleTimer).toBeUndefined()
+    expect((await statusOf(id))?.statusId).toBe('working')
+  })
+
+  test('a continuation respects manual changes to the board', async () => {
+    const { id, feed, finish } = await replay('claude-code')
+    await feed(init, result)
+    await finish()
+    await db.update(issuesTable).set({ statusId: 'done' }).where(eq(issuesTable.id, id))
+    await feed(claudeState('running'), init)
+    expect(await statusOf(id)).toEqual({ statusId: 'done', sessionStatus: 'running' })
+  })
+
+  test('a previous idle cannot finish a just-dispatched prompt', async () => {
+    const { managed, feed, checkRunning, finish } = await replay('claude-code')
+    const sent: string[] = []
+    managed.process.protocolHandler = {
+      sendUserMessage: (text) => {
+        sent.push(text)
+      },
+      interrupt() {},
+      close() {},
+    }
+    managed.pendingInputs.push({ prompt: 'next', busyAction: 'queue' })
+    await feed(init, result, claudeState('idle'), claudeState('idle'))
+    expect(sent).toEqual(['next'])
+    await checkRunning()
+    await feed(claudeState('running'), init, claudeState('idle'))
+    await checkRunning()
+    await feed(result)
+    await finish()
+  })
+
+  test('only main Claude signals can trigger settlement or a failure', async () => {
+    const { id, managed, feed, checkRunning, finish } = await replay('claude-code')
+    const failure = { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['API error'] }
+    await feed(claudeState('requires_action'), init, { ...failure, parent_tool_use_id: 'tool' }, { ...failure, num_turns: 0, origin: { kind: 'task-notification' } }, { ...claudeState('idle'), parent_tool_use_id: 'tool' })
+    await checkRunning()
+    expect(managed.idleFallbackTimer).toBeUndefined()
+    expect(managed.logicalFailure).toBe(false)
+    await feed(claudeState('running'), failure, claudeState('idle'))
+    await finish()
+    expect((await statusOf(id))?.sessionStatus).toBe('failed')
+  })
+
+  test('Claude can recover from a missing result after running then idle', async () => {
+    const { managed, feed, finish } = await replay('claude-code')
+    await feed(claudeState('running'), init, claudeState('idle'))
+    await waitFor(async () => !!managed.settleTimer, 4500)
+    await finish()
+  }, 7000)
+
+  test('a late live background snapshot prevents settlement until it drains', async () => {
+    const { managed, feed, checkRunning, finish } = await replay('claude-code')
+    await feed(init, result, tasks('bg'))
+    await checkRunning()
+    await feed(tasks(), init)
+    expect(managed.bgDrainTimer).toBeUndefined()
+    await feed(result)
+    await finish()
+  })
+
+  test('Codex active and automatic turn starts cancel review before and after the grace window', async () => {
+    const { feed, checkRunning, finish } = await replay('codex')
+    const start = (id: string) => ({ method: 'turn/started', params: { threadId: 't', turn: { id, status: 'inProgress' } } })
+    const end = (id: string) => ({ method: 'turn/completed', params: { threadId: 't', turn: { id, status: 'completed' } } })
+    const active = { method: 'thread/status/changed', params: { threadId: 't', status: { type: 'active', activeFlags: ['waitingOnUserInput'] } } }
+    await feed(start('a'), end('a'), start('b'))
+    await checkRunning()
+    await feed(end('b'))
+    await finish()
+    await feed(active)
+    await checkRunning()
+    await feed(start('c'), { method: 'thread/status/changed', params: { threadId: 't', status: { type: 'idle' } } })
+    await checkRunning()
+    await feed(end('c'))
+    await finish()
+  })
+
+  test('a stale settlement cannot move the board or emit done after reactivation', async () => {
+    const { ctx, id, managed, checkRunning } = await replay('codex')
+    const done: string[] = []
+    const off = appEvents.on('done', (event) => {
+      if (event.issueId === id) done.push(event.finalStatus)
+    })
+    try {
+      handleTurnCompleted(ctx, id, managed.executionId)
+      await waitFor(async () => !!managed.settleTimer, 1000)
+      flushSettleTimer(ctx, managed)
+      handleTurnRestarted(ctx, id, managed.executionId)
+      await Bun.sleep(10)
+      await checkRunning()
+      expect(done).toEqual([])
+    } finally {
+      off()
+    }
+  })
+
+  test('the previous turn cannot arm a timer after another turn started', async () => {
+    const { ctx, id, managed } = await replay('codex')
+    handleTurnCompleted(ctx, id, managed.executionId)
+    dispatch(managed, { type: 'START_TURN' })
+    await Bun.sleep(10)
+    expect(managed.settleTimer).toBeUndefined()
   })
 })

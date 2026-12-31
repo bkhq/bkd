@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { CodexProtocolHandler } from '@/engines/executors/codex'
 import { toSpawnedProtocolHandler } from '@/engines/executors/codex/executor'
 import {
@@ -9,20 +9,15 @@ import {
   STREAM_STALL_TIMEOUT_MS,
 } from '@/engines/issue/constants'
 import type { EngineContext } from '@/engines/issue/context'
+import * as diagnostic from '@/engines/issue/diagnostic'
 import { gcSweep } from '@/engines/issue/gc'
 import type { ManagedProcess } from '@/engines/issue/types'
+import { appEvents } from '@/events'
 
-// Mock emitDiagnosticLog to prevent FK errors from the persistence pipeline.
-// When the full test suite runs, earlier tests instantiate IssueEngine which
-// registers the log pipeline globally. emitDiagnosticLog emits onto appEvents,
-// and the pipeline's persist stage tries to insert into issueLogs — but the
-// fake issue IDs used here don't exist in the DB, causing FK violations that
-// are silently swallowed by persistLogEntry's catch block.
-const mockEmitDiagnosticLog = mock()
-mock.module('@/engines/issue/diagnostic', () => ({
-  emitDiagnosticLog: mockEmitDiagnosticLog,
-  emitErrorLog: mock(),
-}))
+// Keep fake issue IDs out of the global persistence pipeline. Replacing the
+// entire module can cause Bun to reload consumers that register cron actions.
+const mockEmitDiagnosticLog = spyOn(diagnostic, 'emitDiagnosticLog').mockImplementation(() => {})
+afterAll(() => mockEmitDiagnosticLog.mockRestore())
 
 /**
  * GC sweep stall detection tests — verifies:
@@ -43,7 +38,7 @@ function makeManagedProcess(
   overrides: Partial<ManagedProcess> & { issueId: string, executionId: string },
 ): ManagedProcess {
   return {
-    engineType: 'claude-code',
+    engineType: 'grok',
     process: {
       subprocess: { pid: process.pid },
     } as unknown as ManagedProcess['process'],
@@ -108,6 +103,67 @@ function makeContext(entries: MockEntry[]): {
 describe('gcSweep — stream stall detection', () => {
   afterEach(() => {
     mockEmitDiagnosticLog.mockClear()
+  })
+
+  test('a long quiet Claude turn never receives an interrupt probe', () => {
+    const interrupt = mock(() => {})
+    const managed = makeManagedProcess({
+      engineType: 'claude-code',
+      issueId: 'issue-claude',
+      executionId: 'exec-claude',
+      lastActivityAt: new Date(Date.now() - 12 * 60_000),
+      stallDetectedAt: new Date(Date.now() - 8 * 60_000),
+      process: {
+        subprocess: { pid: process.pid },
+        protocolHandler: { interrupt },
+      } as unknown as ManagedProcess['process'],
+    })
+    const { ctx, forceKillCalls } = makeContext([{ id: managed.executionId, meta: managed }])
+    gcSweep(ctx)
+    expect(interrupt).not.toHaveBeenCalled()
+    expect(forceKillCalls).toEqual([])
+    managed.lastActivityAt = new Date(Date.now() - KEEPALIVE_STALL_TIMEOUT_MS - 1)
+    gcSweep(ctx)
+    expect(forceKillCalls).toEqual([managed.executionId])
+    expect(ctx.pm.markFailed).toHaveBeenCalledWith(managed.executionId)
+  })
+
+  test('Claude liveness checks still recover a dead process', () => {
+    const managed = makeManagedProcess({
+      engineType: 'claude-code',
+      issueId: 'issue-claude-dead',
+      executionId: 'exec-claude-dead',
+      lastActivityAt: new Date(Date.now() - STREAM_STALL_TIMEOUT_MS - 1000),
+      process: { subprocess: { isAlive: () => false } } as unknown as ManagedProcess['process'],
+    })
+    const { ctx, forceKillCalls } = makeContext([{ id: managed.executionId, meta: managed }])
+    gcSweep(ctx)
+    expect(forceKillCalls).toEqual([managed.executionId])
+    expect(ctx.pm.markFailed).toHaveBeenCalledWith(managed.executionId)
+  })
+
+  test('reaping an already settled session never sends another done', async () => {
+    const managed = makeManagedProcess({
+      engineType: 'claude-code',
+      issueId: 'issue-idle-settled',
+      executionId: 'exec-idle-settled',
+      turnInFlight: false,
+      turnSettled: true,
+      lastIdleAt: new Date(Date.now() - IDLE_TIMEOUT_MS - 1000),
+    })
+    const { ctx, forceKillCalls } = makeContext([{ id: managed.executionId, meta: managed }])
+    const done = mock(() => {})
+    const off = appEvents.on('done', (event) => {
+      if (event.issueId === managed.issueId) done()
+    })
+    try {
+      gcSweep(ctx)
+      await Bun.sleep(10)
+      expect(forceKillCalls).toEqual([managed.executionId])
+      expect(done).not.toHaveBeenCalled()
+    } finally {
+      off()
+    }
   })
 
   test('Tier 1: detects stall and sets stallDetectedAt (non-destructive)', () => {
@@ -542,9 +598,7 @@ describe('gcSweep — codex turn without displayable output', () => {
 
   const tick = () => new Promise(r => setTimeout(r, 30))
 
-  // `turn/interrupt` ends a Codex turn: the stall probe that is harmless for
-  // Claude settles a live Codex turn as failed. Codex gets no probe — only the
-  // dead-process check and a long cap.
+  // Silent live turns get a liveness check and a long cap.
   test('a silent live Codex turn is never sent an interrupt probe', () => {
     const { managed, handler, interruptMock } = makeCodexProcess(process.pid)
     const { ctx, forceKillCalls } = makeContext([{ id: 'exec-codex', meta: managed }])

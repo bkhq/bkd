@@ -37,7 +37,8 @@ async function saveCategorizedCommandsToSettings(
 
 /** Turn lifecycle signals the stream carries, handled by the issue engine. */
 export interface TurnStreamHooks {
-  onTurnCompleted: () => void
+  onTurnCompleted: (queuedTurnCount?: number) => void
+  onSessionState: (state: 'idle' | 'running' | 'requires_action') => void
   /** The CLI's live background task set changed (full list, `[]` when drained). */
   onBackgroundTasks: (taskIds: string[]) => void
   /** The CLI started another turn on this process. */
@@ -122,16 +123,27 @@ export async function consumeStream(
           continue
         }
 
+        // State frames are internal signals. Keep them out of chat and storage.
+        if (entry.metadata?.subtype === 'session_state_changed') {
+          const state = entry.metadata.state
+          if (!entry.metadata.subagent && (state === 'idle' || state === 'running' || state === 'requires_action')) {
+            callbacks.onSessionState(state)
+          }
+          continue
+        }
+
         // Turn lifecycle state is read by the settle path below, so update it
         // before the entry is emitted.
         const backgroundTaskIds = readBackgroundTaskIds(entry)
         if (backgroundTaskIds) callbacks.onBackgroundTasks(backgroundTaskIds)
         if (isTurnRestartEntry(entry)) callbacks.onTurnRestarted()
+        if (entry.metadata?.subtype === 'thread_active') continue
 
         callbacks.onEntry(entry)
 
         if (isTurnCompletionEntry(entry)) {
-          callbacks.onTurnCompleted()
+          const queued = entry.metadata?.queuedTurnCount
+          callbacks.onTurnCompleted(typeof queued === 'number' ? queued : undefined)
         }
       } catch (entryError) {
         // Log and skip this entry — do not kill the stream consumer.

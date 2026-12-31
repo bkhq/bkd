@@ -5,14 +5,14 @@ import {
   revertAutoReview,
   updateIssueSession,
 } from '@/engines/engine-store'
-import { BG_TASK_DRAIN_GRACE_MS, BG_TASK_HOLD_MS } from '@/engines/issue/constants'
+import { BG_TASK_DRAIN_GRACE_MS } from '@/engines/issue/constants'
 import type { EngineContext } from '@/engines/issue/context'
 import { emitIssueSettled, emitStateChange } from '@/engines/issue/events'
+import { isSuperseded } from '@/engines/issue/process/state'
 import { dispatch } from '@/engines/issue/state'
 import type { TurnStreamHooks } from '@/engines/issue/streams/consumer'
 import type { ManagedProcess } from '@/engines/issue/types'
 import { sendInputToRunningProcess } from '@/engines/issue/user-message'
-import type { ProcessStatus } from '@/engines/types'
 import { emitIssueLogRemoved } from '@/events/issue-events'
 import { logger } from '@/logger'
 
@@ -21,46 +21,45 @@ import { logger } from '@/logger'
 // START_TURN dispatch clears the settle timer and the issue stays in 'working'.
 const SETTLE_GRACE_MS = 3_000
 
+type Settlement = NonNullable<ManagedProcess['settlement']>
+
+function isCurrent(ctx: EngineContext, managed: ManagedProcess, settlement: Settlement): boolean {
+  return managed.settlement === settlement && managed.state !== 'cancelled'
+    && !isSuperseded(ctx, managed)
+}
+
 // ---------- Turn completion ----------
 
 export function handleTurnCompleted(
   ctx: EngineContext,
   issueId: string,
   executionId: string,
+  queuedTurnCount = 0,
 ): void {
   const managed = ctx.pm.get(executionId)?.meta
-  if (!managed || managed.state !== 'running') return
-  // Guard: if turnInFlight is already false, this is a duplicate turn-completion
-  // entry from the stream (e.g. Claude emits a result entry followed by a system
-  // stop entry, or the stream continues producing result entries after settlement).
-  // Without this guard, each entry would trigger a new settlement cycle.
-  if (!managed.turnInFlight) return
-
-  // Background tasks outlive the turn that started them: the CLI reports this
-  // turn complete, then runs another one on the same process once a task
-  // reports back. Withhold the completion until the set drains,
-  // otherwise the issue lands in 'review' while the engine is still working.
-  // A cancel is the user saying they are done waiting — settle it even with
-  // tasks still live, or the interrupt would hang until the hold cap.
-  if (managed.backgroundTasks.size > 0 && !managed.lastInterruptAt) {
-    if (!managed.settleHeldAt) {
-      managed.settleHeldAt = new Date()
-      managed.bgHoldTimer = setTimeout(() => {
-        managed.bgHoldTimer = undefined
-        logger.warn(
-          { issueId, executionId, tasks: [...managed.backgroundTasks] },
-          'issue_turn_bg_hold_expired',
-        )
-        releaseBackgroundHold(ctx, issueId, executionId)
-      }, BG_TASK_HOLD_MS)
-      logger.info(
-        { issueId, executionId, tasks: [...managed.backgroundTasks] },
-        'issue_turn_settle_held_for_background_tasks',
-      )
-    }
-    return
+  if (!managed || managed.state !== 'running' || !managed.turnInFlight) return
+  if (isSuperseded(ctx, managed)) return
+  // The exit monitor delivers queued input on a replacement process.
+  if (managed.exitCode !== undefined && managed.pendingInputs.length) return
+  if (managed.idleFallbackTimer) {
+    clearTimeout(managed.idleFallbackTimer)
+    managed.idleFallbackTimer = undefined
   }
-  clearBackgroundHold(managed)
+
+  if (!managed.lastInterruptAt && managed.exitCode === undefined) {
+    // The CLI already owns the next input. Keep BKD's queue for a later idle.
+    if (queuedTurnCount > 0) {
+      dispatch(managed, { type: 'START_TURN' })
+      return
+    }
+
+    // Claude may emit a result before idle, and idle before a task drains.
+    // Wait for both when present. Older CLIs only report the result.
+    if (managed.backgroundTasks.size > 0 || managed.claudeState === 'running' || managed.claudeState === 'requires_action') {
+      managed.settleHeldAt ??= new Date()
+      return
+    }
+  }
 
   dispatch(managed, { type: 'TURN_COMPLETED' })
   logger.debug(
@@ -85,8 +84,10 @@ export function handleTurnCompleted(
   // Track when the process became idle for idle timeout cleanup
   managed.lastIdleAt = new Date()
 
-  const finalStatus = managed.logicalFailure ? 'failed' : 'completed'
-  emitStateChange(issueId, executionId, finalStatus as ProcessStatus)
+  const settlement: Settlement = { finalStatus: managed.logicalFailure ? 'failed' : 'completed' }
+  managed.settlement = settlement
+  const { finalStatus } = settlement
+  emitStateChange(issueId, executionId, finalStatus)
 
   // Phase 1: Immediately update sessionStatus + handle session errors + pending
   // DB messages. The statusId change (working → review) and the frontend
@@ -124,7 +125,12 @@ export function handleTurnCompleted(
       // If the user sent messages while the engine was busy, they were queued
       // as pending in the DB. Relocate: hide old pending row, let follow-up
       // create a new entry at the current position in the conversation.
+      if (!isCurrent(ctx, managed, settlement)) return
       const relocated = await relocatePendingForProcessing(issueId)
+      if (!isCurrent(ctx, managed, settlement)) {
+        if (relocated) restorePendingVisibility(relocated.oldIds)
+        return
+      }
       if (relocated) {
         logger.info(
           { issueId, executionId, oldPendingIds: relocated.oldIds, mergedCount: relocated.oldIds.length },
@@ -132,6 +138,10 @@ export function handleTurnCompleted(
         )
         try {
           const issue = await getIssueWithSession(issueId)
+          if (!isCurrent(ctx, managed, settlement)) {
+            restorePendingVisibility(relocated.oldIds)
+            return
+          }
           await ctx.followUpIssue?.(
             issueId,
             relocated.prompt,
@@ -152,149 +162,69 @@ export function handleTurnCompleted(
         }
       }
 
-      // Phase 2: Move to review.
-      // If the process already exited (non-conversational engines like echo
-      // or claude-code one-shot), settle immediately — the grace period is
-      // only useful while the process is still alive and can accept follow-ups.
+      if (!isCurrent(ctx, managed, settlement)) return
       if (managed.exitCode !== undefined) {
-        await settleAfterGrace(ctx, issueId, executionId, managed, finalStatus)
+        await settleAfterGrace(ctx, managed, settlement)
       } else {
-        // Process still alive — schedule delayed settle. If the user sends a
-        // follow-up within SETTLE_GRACE_MS, the START_TURN dispatch clears
-        // this timer and the issue stays in 'working'.
-        if (managed.settleTimer) clearTimeout(managed.settleTimer)
-        managed.settleTimerStatus = finalStatus
         managed.settleTimer = setTimeout(() => {
+          if (managed.settlement !== settlement) return
           managed.settleTimer = undefined
-          managed.settleTimerStatus = undefined
-          void settleAfterGrace(ctx, issueId, executionId, managed, finalStatus)
+          void settleAfterGrace(ctx, managed, settlement)
         }, SETTLE_GRACE_MS)
       }
     } catch (error) {
-      // Cancel any pending delayed settle — the fallback below will handle it.
-      if (managed.settleTimer) {
-        clearTimeout(managed.settleTimer)
-        managed.settleTimer = undefined
-        managed.settleTimerStatus = undefined
-      }
+      if (!isCurrent(ctx, managed, settlement)) return
       logger.error({ issueId, executionId, error }, 'issue_turn_settle_failed')
-      // Safety net: ensure frontend is always notified even if settlement
-      // partially failed. Without this, the frontend never receives the
-      // 'done' SSE event and stays stuck in "thinking" state indefinitely
-      // (terminal states are filtered from the 'state' subscriber).
-      //
-      // Guard: skip if a follow-up has reactivated the issue.
-      // Check for a DIFFERENT active PM process for this issue (not our own
-      // executionId). Also check if DB status already diverged to a terminal
-      // state we didn't set.
+      // If the write failed, keep the frontend from waiting indefinitely.
       try {
         const freshIssue = await getIssueWithSession(issueId)
-        const currentStatus = freshIssue?.sessionFields.sessionStatus
-        const hasOtherActive = ctx.pm
-          .getActive()
-          .some(e => e.meta.issueId === issueId && e.id !== executionId)
-        if (
-          hasOtherActive ||
-          (currentStatus !== finalStatus &&
-            currentStatus !== 'running' &&
-            currentStatus !== 'pending')
-        ) {
-          logger.debug(
-            {
-              issueId,
-              executionId,
-              finalStatus,
-              currentStatus,
-              hasOtherActive,
-            },
-            'issue_turn_settle_catch_skipped_reactivated',
-          )
-          return
-        }
+        const status = freshIssue?.sessionFields.sessionStatus
+        if (!isCurrent(ctx, managed, settlement) || (status !== finalStatus && status !== 'running' && status !== 'pending')) return
         await updateIssueSession(issueId, { sessionStatus: finalStatus })
       } catch (innerErr) {
         logger.error({ issueId, executionId, err: innerErr }, 'issue_turn_settle_catch_db_failed')
       }
-      emitIssueSettled(issueId, executionId, finalStatus)
+      if (isCurrent(ctx, managed, settlement)) emitIssueSettled(issueId, executionId, finalStatus)
     }
   })()
 }
 
-/**
- * Phase 2 of turn settlement: runs after SETTLE_GRACE_MS.
- * Moves the issue to 'review' and emits the settled event, unless a new
- * turn started during the grace period (turnSettled would be false).
- */
+// Revalidate after every await. Another turn can start and finish on the
+// same process while a previous callback is reading the session.
 async function settleAfterGrace(
   ctx: EngineContext,
-  issueId: string,
-  executionId: string,
   managed: ManagedProcess,
-  finalStatus: string,
+  settlement: Settlement,
 ): Promise<void> {
+  const { issueId, executionId } = managed
+  const { finalStatus } = settlement
   try {
-    // Guard: if a new turn started during the grace period, skip
-    if (!managed.turnSettled) {
-      logger.debug({ issueId, executionId }, 'issue_turn_settle_cancelled_new_turn')
+    const issue = await getIssueWithSession(issueId)
+    if (!isCurrent(ctx, managed, settlement) || issue?.sessionFields.sessionStatus !== finalStatus) return
+
+    const moved = await autoMoveToReview(issueId, finalStatus)
+    if (!isCurrent(ctx, managed, settlement)) {
+      if (moved) await revertAutoReview(issueId)
       return
     }
-
-    // Guard: if a follow-up reactivated the issue while we waited, the DB
-    // sessionStatus will no longer match finalStatus.
-    const freshIssue = await getIssueWithSession(issueId)
-    if (freshIssue && freshIssue.sessionFields.sessionStatus !== finalStatus) {
-      logger.debug(
-        {
-          issueId,
-          executionId,
-          finalStatus,
-          currentStatus: freshIssue.sessionFields.sessionStatus,
-        },
-        'issue_turn_settle_skipped_reactivated',
-      )
-      return
-    }
-
-    if (await autoMoveToReview(issueId)) managed.autoMovedToReview = true
+    managed.autoMovedToReview = moved
     emitIssueSettled(issueId, executionId, finalStatus)
     logger.info({ issueId, executionId, finalStatus }, 'issue_turn_settled')
   } catch (err) {
     logger.error({ issueId, executionId, err }, 'issue_turn_delayed_settle_failed')
-    // Safety net: always notify frontend even on error
-    if (managed.turnSettled) {
-      emitIssueSettled(issueId, executionId, finalStatus)
-    }
+    if (isCurrent(ctx, managed, settlement)) emitIssueSettled(issueId, executionId, finalStatus)
   }
 }
 
-/**
- * Flush a pending settle timer immediately (e.g. when the process exits).
- * This avoids waiting the full SETTLE_GRACE_MS for engines where the process
- * exits after each turn — the grace period is only useful while the process
- * is still alive and can receive follow-up input.
- */
-export function flushSettleTimer(
-  ctx: EngineContext,
-  managed: ManagedProcess,
-): void {
-  if (!managed.settleTimer) return
+/** On process exit there is no need to wait for another live turn. */
+export function flushSettleTimer(ctx: EngineContext, managed: ManagedProcess): void {
+  if (!managed.settleTimer || !managed.settlement) return
   clearTimeout(managed.settleTimer)
-  const finalStatus = managed.settleTimerStatus ?? (managed.logicalFailure ? 'failed' : 'completed')
   managed.settleTimer = undefined
-  managed.settleTimerStatus = undefined
-  void settleAfterGrace(ctx, managed.issueId, managed.executionId, managed, finalStatus)
+  void settleAfterGrace(ctx, managed, managed.settlement)
 }
 
 // ---------- Background tasks ----------
-
-/** Drop a withheld completion and its timers. */
-export function clearBackgroundHold(managed: ManagedProcess): void {
-  if (managed.bgHoldTimer) clearTimeout(managed.bgHoldTimer)
-  if (managed.bgDrainTimer) clearTimeout(managed.bgDrainTimer)
-  managed.bgHoldTimer = undefined
-  managed.bgDrainTimer = undefined
-  managed.settleHeldAt = undefined
-}
 
 /**
  * Mirror the CLI's live background task set. Draining it while a completion is
@@ -309,8 +239,13 @@ export function handleBackgroundTasks(
   taskIds: string[],
 ): void {
   const managed = ctx.pm.get(executionId)?.meta
-  if (!managed) return
+  if (!managed || managed.state !== 'running' || managed.exitCode !== undefined) return
   managed.backgroundTasks = new Set(taskIds)
+  // A snapshot can arrive after the result, even during the review grace.
+  if (taskIds.length && managed.turnSettled && !managed.lastInterruptAt) {
+    handleTurnRestarted(ctx, issueId, executionId)
+    managed.settleHeldAt = new Date()
+  }
 
   if (managed.bgDrainTimer) {
     clearTimeout(managed.bgDrainTimer)
@@ -324,20 +259,15 @@ export function handleBackgroundTasks(
   }, BG_TASK_DRAIN_GRACE_MS)
 }
 
-/**
- * Stop waiting on background tasks and settle the withheld completion. Clears
- * the task set so the settle path cannot immediately hold again — reached
- * either because the tasks drained or because the hold hit its cap.
- */
+// A timer is never evidence that a task finished. Only a snapshot can
+// drain the set. Process exit and stall recovery have their own paths.
 export function releaseBackgroundHold(
   ctx: EngineContext,
   issueId: string,
   executionId: string,
 ): void {
   const managed = ctx.pm.get(executionId)?.meta
-  if (!managed?.settleHeldAt) return
-  clearBackgroundHold(managed)
-  managed.backgroundTasks.clear()
+  if (!managed?.settleHeldAt || managed.backgroundTasks.size) return
   handleTurnCompleted(ctx, issueId, executionId)
 }
 
@@ -355,25 +285,60 @@ export function handleTurnRestarted(
 ): void {
   const managed = ctx.pm.get(executionId)?.meta
   if (!managed || managed.state !== 'running') return
-  // Only a still-running process can reopen; a settled turn on an exited one
-  // is genuinely over.
-  if (!managed.turnSettled || managed.exitCode !== undefined) return
-
+  if (managed.exitCode !== undefined || isSuperseded(ctx, managed)) return
+  // A held result still has turnInFlight=true. Its drain callback belongs
+  // to the old turn just as much as an already armed review timer does.
+  const wasSettled = managed.turnSettled
+  if (!wasSettled && !managed.settleHeldAt && !managed.idleFallbackTimer) return
+  const undoReview = managed.autoMovedToReview
   dispatch(managed, { type: 'START_TURN' })
+  if (!wasSettled) return
   logger.info({ issueId, executionId }, 'issue_turn_reopened')
   emitStateChange(issueId, executionId, 'running')
 
   void (async () => {
     try {
       await updateIssueSession(issueId, { sessionStatus: 'running' })
-      if (managed.autoMovedToReview) {
-        managed.autoMovedToReview = false
-        await revertAutoReview(issueId)
-      }
+      if (undoReview) await revertAutoReview(issueId)
     } catch (err) {
       logger.error({ issueId, executionId, err }, 'issue_turn_reopen_failed')
     }
   })()
+}
+
+function handleSessionState(
+  ctx: EngineContext,
+  issueId: string,
+  executionId: string,
+  state: NonNullable<ManagedProcess['claudeState']>,
+): void {
+  const managed = ctx.pm.get(executionId)?.meta
+  if (!managed || managed.state !== 'running' || managed.exitCode !== undefined) return
+
+  const previous = managed.claudeState
+  if (state !== 'idle') {
+    if (managed.turnSettled || !previous || previous === 'idle') {
+      handleTurnRestarted(ctx, issueId, executionId)
+    }
+    managed.claudeState = state
+    return
+  }
+
+  // A trailing idle from the previous result can arrive after BKD has sent
+  // a queued prompt. Wait for activity belonging to the new turn first.
+  if (!managed.turnInFlight || !previous || previous === 'idle') return
+  managed.claudeState = 'idle'
+  if (managed.settleHeldAt) {
+    if (!managed.bgDrainTimer) releaseBackgroundHold(ctx, issueId, executionId)
+    return
+  }
+
+  // Idle can precede the result. Give the real result (including failures
+  // and queue counts) priority, but allow a missing result to recover.
+  managed.idleFallbackTimer = setTimeout(() => {
+    managed.idleFallbackTimer = undefined
+    handleTurnCompleted(ctx, issueId, executionId)
+  }, SETTLE_GRACE_MS)
 }
 
 /** Stream hooks for one execution, wired by `register`. */
@@ -383,7 +348,8 @@ export function makeStreamHooks(
   executionId: string,
 ): TurnStreamHooks {
   return {
-    onTurnCompleted: () => handleTurnCompleted(ctx, issueId, executionId),
+    onTurnCompleted: count => handleTurnCompleted(ctx, issueId, executionId, count),
+    onSessionState: state => handleSessionState(ctx, issueId, executionId, state),
     onBackgroundTasks: taskIds => handleBackgroundTasks(ctx, issueId, executionId, taskIds),
     onTurnRestarted: () => handleTurnRestarted(ctx, issueId, executionId),
   }
@@ -428,6 +394,7 @@ export async function flushQueuedInputs(
   if (lastModel) {
     await updateIssueSession(issueId, { model: lastModel })
   }
+  if (managed.turnInFlight || managed.state !== 'running' || managed.pendingInputs[0] !== all[0]) return
   try {
     sendInputToRunningProcess(
       ctx,

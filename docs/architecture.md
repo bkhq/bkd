@@ -137,7 +137,7 @@ The most complex subsystem — bridges API routes and CLI-based AI agents.
 
 | Engine | Protocol | CLI | Behavior |
 |--------|----------|-----|----------|
-| `claude-code` | `stream-json` | `claude` binary | Streaming JSON over stdout; process exits after each turn |
+| `claude-code` | `stream-json` | `claude` binary | Bidirectional JSON over stdio, process stays alive between turns |
 | `codex` | `json-rpc` | `codex app-server` | JSONL JSON-RPC over stdio; process **stays alive** between turns |
 | `grok` | `stream-json` | `grok -p` (Grok Build) | `streaming-messages-json` over stdout, one prompt per process; follow-up resumes with `-r`, cancel is SIGTERM |
 | `cursor` | `stream-json` | `cursor-agent -p` (Cursor CLI) | `stream-json` over stdout, one prompt per process; `--resume <id>` creates or resumes the session, cancel is SIGTERM |
@@ -208,8 +208,19 @@ Generic `ProcessManager<TMeta>` for subprocess lifecycle:
 Route handler → IssueEngine.executeIssue() → acquires per-issue lock
   → updates DB (sessionStatus='running') → executor.spawn() → ProcessManager.register()
   → consumeStream() (async generator over stdout) → persistence/ (DB) + events/ (SSE)
-  → monitorCompletion() → settleIssue() (status → 'review')
+  → conversational turn completion → flush queued inputs or schedule review and done
+  → monitorCompletion() drains stdout on exit and settles outstanding work
 ```
+
+#### Turn settlement
+
+Claude Code and Codex can start another turn on the same live process. When a turn ends, BKD first checks for pending inputs. If none are waiting, it records the session outcome and waits three seconds before moving the board to `review` and emitting `done`. A follow-up invalidates the previous turn's timers and pending writes. A later automatic restart restores `working` only if BKD moved the issue to review. A replaced process relinquishes ownership before shutdown.
+
+- **Codex** tracks the attached thread and current turn in wire order. A matching `turn/completed` ends the turn. `turn/started` and an active thread, including waits for approval or user input, invalidate pending settlement. An idle thread status alone has no completion semantics.
+- **Claude Code** requests `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`. A main result waits for idle if the CLI has signaled activity. Idle following activity gives the result three seconds to arrive before acting as a fallback. Older streams can settle from a result alone. A positive `queued_turn_count` means the CLI owns another input. Only the next real completion can release BKD's queue.
+- **Background work** holds a result while the latest Claude task snapshot contains non-ambient tasks. An empty snapshot starts a three-second wait for a continuation. A new `init` or renewed activity cancels the hold. A timeout alone cannot clear live tasks. Child results and zero-turn task notifications do not finish the main turn.
+
+The issue engine checks silent Claude and Codex processes for liveness after three minutes. It reserves interrupts for cancellation. Without keep-alive, a dead process or 30 minutes of continuous silence triggers failure recovery. With keep-alive, only a confirmed dead process is reclaimed after 30 minutes of silence. Reaping an already settled idle process sends no additional `done`.
 
 #### State Axes
 

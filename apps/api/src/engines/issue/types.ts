@@ -11,6 +11,8 @@ export interface ManagedProcess {
   startedAt: Date
   finishedAt?: Date
   exitCode?: number
+  /** A replacement owns the issue, so this process exits without settling it. */
+  superseded?: boolean
   logs: ExecutionStore
   retryCount: number
   turnInFlight: boolean
@@ -89,12 +91,12 @@ export interface ManagedProcess {
    * within the grace period prevent the premature review transition.
    */
   settleTimer?: ReturnType<typeof setTimeout>
-  /**
-   * The finalStatus ('completed' | 'failed') captured at turn-completion time.
-   * Stored so that flushSettleTimer uses the same value that was persisted to
-   * the DB in Phase 1, avoiding a mismatch if logicalFailure changes later.
-   */
-  settleTimerStatus?: string
+  /** Identity invalidates pending writes even if the next turn finishes with the same status. */
+  settlement?: { finalStatus: 'completed' | 'failed' }
+  /** Only present when Claude emits session-state frames for this turn. */
+  claudeState?: 'idle' | 'running' | 'requires_action'
+  /** Allow a result to follow idle before treating idle alone as completion. */
+  idleFallbackTimer?: ReturnType<typeof setTimeout>
   /**
    * Live background/subagent task ids, mirrored from the CLI's
    * `background_tasks_changed` events. Non-empty means the engine still has
@@ -102,12 +104,9 @@ export interface ManagedProcess {
    */
   backgroundTasks: Set<string>
   /**
-   * Set when a turn-completion signal was withheld because background tasks
-   * were still live. Cleared when the hold is released or a new turn starts.
+   * A result awaiting session idle or the end of background work.
    */
   settleHeldAt?: Date
-  /** Cap timer: releases the hold if the tasks never report back. */
-  bgHoldTimer?: ReturnType<typeof setTimeout>
   /**
    * Armed when the task set drains: gives the CLI a moment to start the
    * follow-up turn it normally runs off the task notification.

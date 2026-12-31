@@ -305,5 +305,6 @@ describe('claude executor effort', () => {
 
     const without = await (claude as any).createBaseBuilder({ workingDir: '/tmp', prompt: 'x' }, env)
     expect(without.build().env.CLAUDE_CODE_EFFORT_LEVEL).toBe('low')
+    expect(without.build().env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe('1')
   })
 })

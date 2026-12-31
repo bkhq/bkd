@@ -144,7 +144,7 @@ The most complex subsystem — bridges API routes and CLI-based AI agents.
 
 **Engine types and protocols:**
 
-- `claude-code` — `stream-json` protocol (streaming JSON over stdout, process exits after each turn).
+- `claude-code` — bidirectional `stream-json` over stdio. The process stays alive between turns.
   Requires a CLI new enough to accept `--forward-subagent-text` (verified on 2.1.231); BKD passes it
   unconditionally so subagent turns reach the chat, and an older CLI fails to start rather than
   silently hiding subagent activity
@@ -167,7 +167,7 @@ Each engine has an executor in `executors/<name>/executor.ts` implementing `Engi
 - **`issue/engine.ts`** — `IssueEngine` singleton facade. Per-issue serial lock prevents concurrent operations. Manages entry counters, turn indexes, log/state callbacks. Public API: `executeIssue`, `followUpIssue`, `restartIssue`, `cancelIssue`, etc.
 - **`issue/orchestration/`** — `execute.ts`, `follow-up.ts`, `restart.ts`, `cancel.ts`
 - **`issue/lifecycle/`** — Spawn with session fallback, completion monitoring (auto-retry on failure, pending message coalescence), settlement
-  - Settlement waits on background tasks: while the CLI's `background_tasks_changed` set is non-empty, a `result` does not settle the issue, because the CLI runs another turn once a task reports back. The hold is capped at 10 min, and a turn that reopens on a live process reverts the automatic move to `review`
+  - A new turn cancels pending settlement, including the three-second review timer. A late restart reverses only an automatic move to `review`. See [turn settlement](docs/architecture.md#turn-settlement) for protocol signals and timeouts.
 - **`issue/streams/`** — Stdout consumption via async generator, log classification, stderr drain
 - **`reconciler.ts`** — Safety net: marks stale `running`/`pending` sessions as `failed` on startup; moves orphaned `working` issues to `review`. Runs on startup + every 60s + 1s after each issue settlement.
 - **`startup-probe.ts`** — Engine discovery with 3-tier cache: memory (10 min) → DB (`appSettings`, no expiry) → live probe (15s per-engine timeout, all engines probed in parallel). A probe spawns the engine CLIs — for Claude that includes `claude auth status`, which touches the rotating OAuth credential — so it runs only on demand: first install, a vanished binary, or the settings "probe engines" button. `claude-code`'s models come from the CLI's stream-json `initialize`
@@ -180,7 +180,8 @@ Each engine has an executor in `executors/<name>/executor.ts` implementing `Engi
 Route handler → IssueEngine.executeIssue() → acquires per-issue lock
   → updates DB (sessionStatus='running') → executor.spawn() → ProcessManager.register()
   → consumeStream() (async generator over stdout) → persistence/ (DB writes) + events/ (SSE emit)
-  → monitorCompletion() watches subprocess.exited → settleIssue() (status → 'review')
+  → conversational turn completion → flush queued inputs or schedule review and done
+  → monitorCompletion() drains stdout on exit and settles outstanding work
 ```
 
 **Follow-up senders:** a follow-up the user did not write carries `metadata.sender` on its `user-message`
@@ -191,10 +192,10 @@ agent can fill `sender`. The chat renders these on the left (agent card with a l
 instead of the user's bubble. Queued messages are merged per sender only: `relocatePendingForProcessing()` takes the
 leading run from one sender, and the rest flush after that turn.
 
-**Follow-up flow** (Codex is special — process stays alive):
+**Follow-up flow**
 
-- Claude: spawns new process with `--resume <sessionId>` flag
-- Codex: sends `turn/start` to existing process via JSON-RPC; if process died, spawns new `app-server` with `thread/resume`. `thread/resume` must re-send the thread params (`cwd`, `sandbox`, `approvalPolicy`, `model`) — the app-server does not restore them and silently falls back to `~/.codex/config.toml` defaults
+- Claude sends a user message on the live stream. A replacement process uses `--resume <sessionId>`.
+- Codex sends `turn/start` to the live app-server. A replacement uses `thread/resume` with `excludeTurns: true` and the thread settings (`cwd`, `sandbox`, `approvalPolicy`, `model`) so local configuration defaults do not change the resumed session.
 
 #### Real-Time Events (`events/`)
 

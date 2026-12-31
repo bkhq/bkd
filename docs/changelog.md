@@ -1661,3 +1661,12 @@ Completed `20261125-2209-codex-models-spawn-error`.
   `AbortError` produced by `Readable.toWeb()` on Bun's already-destroyed stdio.
 - [pitfall] Under `bun test`, `expect(promise).rejects` on Bun's spawn `SystemError` reports an
   unhandled error and fails the test; catch the rejection and assert on the error instead.
+
+## 2026-12-31 00:10 [BUG-P1]
+
+Fixed premature review and completion notifications during [Codex and Claude continuations](plan/20261229-2256-engine-turn-continuity.md).
+
+- Codex filters stale and foreign turn completions before changing the interrupt target or accounting for a turn.
+- Claude tracks session activity, pending sends, numbered results and non-ambient background tasks. Silent turns receive liveness checks. A timer can no longer mark live background work successful.
+- Resumed activity invalidates earlier settlement callbacks. A replaced process cannot move the issue to review on exit. Pending messages survive a clean exit before the last idle signal.
+- Verified with local CLI fixtures, API regressions and `bun run check` on Bun 1.4.2.

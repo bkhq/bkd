@@ -3,20 +3,8 @@ import type { NormalizedLogEntry } from '@/engines/types'
 // ---------- Pure classification functions ----------
 
 export function isTurnCompletionEntry(entry: NormalizedLogEntry): boolean {
-  // Signals forwarded from a subagent end that subagent's turn, not the main
-  // one. CLI 2.1.251 only ever emits a main-thread `result`, so this is
-  // defence against a future CLI that forwards subagent-scoped completions.
-  if (entry.metadata?.subagent) return false
-
-  // Explicit signals set by the normalizer when it recognizes a turn-over
-  // message. These cover:
-  //  - Claude `type: 'result'` → turnCompleted + resultSubtype
-  //  - Claude `type: 'system', subtype: 'session_state_changed', state: 'idle'`
-  //    → turnCompleted (the SDK's "authoritative turn-over signal")
-  //  - Codex normalizer setting turnCompleted on its own completions.
-  // A looser fallback keyed on `metadata.duration` was removed: it duplicated
-  // the result path and risked false positives on background task
-  // notifications whose usage blocks also carry a duration_ms field.
+  // Keep the usage on these results without ending the main turn.
+  if (entry.metadata?.subagent || entry.metadata?.notificationOnly) return false
   if (entry.metadata?.turnCompleted === true) return true
   if (entry.metadata && Object.hasOwn(entry.metadata, 'resultSubtype')) {
     return true
@@ -47,11 +35,9 @@ export function readBackgroundTaskIds(entry: NormalizedLogEntry): string[] | und
   return Array.isArray(ids) ? (ids as string[]) : []
 }
 
-/**
- * The CLI re-emits `init` when it starts another turn on the same process —
- * what it does after a background task reports back. Mid-stream, that means a
- * turn we already settled is no longer over.
- */
+// Automatic starts have no BKD user message to dispatch START_TURN.
 export function isTurnRestartEntry(entry: NormalizedLogEntry): boolean {
-  return entry.entryType === 'system-message' && entry.metadata?.subtype === 'init'
+  if (entry.entryType !== 'system-message' || entry.metadata?.subagent) return false
+  const subtype = entry.metadata?.subtype
+  return subtype === 'init' || subtype === 'turn_started' || subtype === 'thread_active'
 }

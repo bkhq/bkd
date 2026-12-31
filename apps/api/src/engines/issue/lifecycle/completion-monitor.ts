@@ -4,15 +4,15 @@ import type { EngineContext } from '@/engines/issue/context'
 import { emitDiagnosticLog, emitErrorLog } from '@/engines/issue/diagnostic'
 import { emitStateChange } from '@/engines/issue/events'
 import { withIssueLock } from '@/engines/issue/process/lock'
-import { cleanupDomainData, syncPmState } from '@/engines/issue/process/state'
-import { dispatch } from '@/engines/issue/state'
+import { cleanupDomainData, isSuperseded, syncPmState } from '@/engines/issue/process/state'
+import { clearTurnWait, dispatch } from '@/engines/issue/state'
 import type { ManagedProcess } from '@/engines/issue/types'
 import { getPidFromManaged } from '@/engines/issue/utils/pid'
 import type { EngineType, ProcessStatus } from '@/engines/types'
 import { logger } from '@/logger'
 import { settleIssue } from './settle'
 import { spawnFollowUpProcess, spawnRetry } from './spawn'
-import { clearBackgroundHold, flushSettleTimer } from './turn-completion'
+import { flushSettleTimer, handleTurnCompleted } from './turn-completion'
 
 // ---------- Helpers ----------
 
@@ -54,8 +54,8 @@ export function monitorCompletion(
     try {
       const exitCode = await managed.process.subprocess.exited
       dispatch(managed, { type: 'SET_EXIT_CODE', exitCode })
-      // Nothing is left to wait for once the process is gone.
-      clearBackgroundHold(managed)
+      const hadHeldResult = !!managed.settleHeldAt
+      clearTurnWait(managed)
       const pid = getPidFromManaged(managed)
       logger.info(
         {
@@ -93,6 +93,17 @@ export function monitorCompletion(
           // Stream error already handled by consumeStream's catch handler
         }
         managed.debugLog?.event('stdout_drained_before_settle')
+      }
+
+      if (isSuperseded(ctx, managed)) {
+        cleanupDomainData(ctx, executionId)
+        return
+      }
+
+      // A clean exit can replace the final idle. Run the normal pending
+      // message flow once, after all buffered results have been consumed.
+      if (exitCode === 0 && hadHeldResult && !managed.lastInterruptAt) {
+        handleTurnCompleted(ctx, issueId, executionId)
       }
 
       // If the issue was already settled by handleTurnCompleted (conversational

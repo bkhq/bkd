@@ -919,3 +919,51 @@ describe('CodexProtocolHandler', () => {
     })
   })
 })
+
+describe('Codex turn ownership', () => {
+  const turn = (threadId: string, id: string, status: string) => JSON.stringify({
+    method: status === 'inProgress' ? 'turn/started' : 'turn/completed',
+    params: { threadId, turn: { id, status } },
+  })
+
+  test('foreign, late and duplicate events never reach the main turn consumer', async () => {
+    const stdout = createMockStdout()
+    const handler = new CodexProtocolHandler(createMockStdin().sink, stdout.stream)
+    const resume = handler.resumeThread('main')
+    stdout.push(JSON.stringify({ id: 1, result: { thread: { id: 'main' } } }))
+    await resume
+    const a = turn('main', 'a', 'inProgress')
+    const b = turn('main', 'b', 'inProgress')
+    const end = turn('main', 'b', 'interrupted')
+    stdout.push(a)
+    stdout.push(b)
+    stdout.push(turn('child', 'c', 'inProgress'))
+    stdout.push(turn('child', 'c', 'failed'))
+    stdout.push(JSON.stringify({ method: 'thread/status/changed', params: { threadId: 'child', status: { type: 'active' } } }))
+    stdout.push(turn('main', 'a', 'completed'))
+    stdout.push(JSON.stringify({ method: 'turn/completed', params: { threadId: 'main', turn: { status: 'completed' } } }))
+    stdout.push(JSON.stringify({ method: 'turn/completed', params: { threadId: 'main', turn: { id: 'b', status: 'inProgress' } } }))
+    await tick()
+    expect(handler.turnId).toBe('b')
+    stdout.push(end)
+    stdout.push(end)
+    stdout.close()
+    const lines = (await new Response(handler.notifications).text()).trim().split('\n')
+    expect(lines.slice(1)).toEqual([a, b, end])
+    expect(handler.turnId).toBeUndefined()
+  })
+
+  test('a batched start response cannot resurrect a finished turn', async () => {
+    const stdout = createMockStdout()
+    const handler = new CodexProtocolHandler(createMockStdin().sink, stdout.stream)
+    const start = handler.startTurn('main', 'prompt')
+    stdout.push([
+      JSON.stringify({ id: 1, result: { turn: { id: 'a' } } }),
+      turn('main', 'a', 'inProgress'),
+      turn('main', 'a', 'completed'),
+    ].join('\n'))
+    expect(await start).toBe('a')
+    expect(handler.turnId).toBeUndefined()
+    stdout.close()
+  })
+})
