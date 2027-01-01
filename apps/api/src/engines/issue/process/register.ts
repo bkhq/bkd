@@ -1,4 +1,5 @@
 import { kill } from 'node:process'
+import { updateIssueSession } from '@/engines/engine-store'
 import type { EngineContext } from '@/engines/issue/context'
 import { createIssueDebugLog, teeStreamToDebug } from '@/engines/issue/debug-log'
 import { emitDiagnosticLog } from '@/engines/issue/diagnostic'
@@ -15,6 +16,7 @@ import type { ManagedProcess } from '@/engines/issue/types'
 import { getPidFromManaged } from '@/engines/issue/utils/pid'
 import type { EngineType, NormalizedLogEntry, SpawnedProcess } from '@/engines/types'
 import { logger } from '@/logger'
+import { isSuperseded } from './state'
 
 // ---------- Process registration ----------
 
@@ -69,7 +71,7 @@ export function register(
     worktreePath,
     pendingInputs: [],
     spawnCwd,
-    externalSessionId,
+    externalSessionId: process.externalSessionId === null ? undefined : externalSessionId,
     backgroundTasks: new Set(),
     autoMovedToReview: false,
   }
@@ -96,6 +98,12 @@ export function register(
     getManaged: () => ctx.pm.get(executionId)?.meta,
     getTurnIndex: () => ctx.turnIndexes.get(executionId) ?? 0,
     onEntry: entry => handleStreamEntry(issueId, executionId, entry),
+    onExternalSessionId: async (sessionId) => {
+      if (sessionId !== managed.externalSessionId && managed.state === 'running' && !isSuperseded(ctx, managed)) {
+        await updateIssueSession(issueId, { externalSessionId: sessionId })
+        managed.externalSessionId = sessionId
+      }
+    },
     ...hooks,
     onStreamError: error => handleStreamError(ctx, issueId, executionId, error),
   }
@@ -138,6 +146,9 @@ export function register(
     .then(() => {
       debugLog.event('stdout_stream_ended')
       logger.debug({ issueId, executionId }, 'consume_stream_promise_resolved')
+
+      // One-shot CLIs can close stdout just before their exit is observed.
+      if (process.settleOnExit) return
 
       // Detect stdout pipe breakage: stream ended but process is still alive.
       // After an interrupt the engine may close stdout before it exits (grok

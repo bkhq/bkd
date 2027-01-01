@@ -1670,3 +1670,7 @@ Fixed premature review and completion notifications during [Codex and Claude con
 - Claude tracks session activity, pending sends, numbered results and non-ambient background tasks. Silent turns receive liveness checks. A timer can no longer mark live background work successful.
 - Resumed activity invalidates earlier settlement callbacks. A replaced process cannot move the issue to review on exit. Pending messages survive a clean exit before the last idle signal.
 - Verified with local CLI fixtures, API regressions and `bun run check` on Bun 1.4.2.
+
+## 2027-01-01 11:46 [feature]
+
+Added [Antigravity CLI support](plan/20270101-1136-antigravity-cli.md) for engine discovery, issue execution, and follow-ups.

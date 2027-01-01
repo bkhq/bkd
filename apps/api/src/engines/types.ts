@@ -1,10 +1,10 @@
-import type { EffortLevel } from '@bkd/shared'
+import type { EffortLevel, EngineType } from '@bkd/shared'
 import type { Subprocess } from '@/engines/spawn'
 
 // ---------- Enums / Literal Unions ----------
 
 // Supported AI engine types
-export type EngineType = 'claude-code' | 'codex' | 'grok' | 'cursor'
+export type { EngineType } from '@bkd/shared'
 
 // Communication protocols
 export type EngineProtocol = 'stream-json' | 'json-rpc'
@@ -185,8 +185,10 @@ export interface SpawnedProcess {
     sendUserMessage?: (content: string) => void
     onActivity?: () => void
   }
-  /** Override the caller-provided externalSessionId (used by engines that generate their own session IDs, e.g. Codex thread IDs). */
-  externalSessionId?: string
+  /** Override the caller's ID. Null means the CLI will report the ID in its output. */
+  externalSessionId?: string | null
+  /** Let the process exit drain stdout and deliver queued input on a new process. */
+  settleOnExit?: boolean
   /** The full spawn command for display in the process manager */
   spawnCommand?: string
 }
@@ -202,6 +204,8 @@ export interface ToolDetail {
 
 // Normalized log entry (unified format for all engines)
 export interface NormalizedLogEntry {
+  /** Session ID assigned by the CLI after spawn. */
+  externalSessionId?: string
   messageId?: string
   replyToMessageId?: string
   timestamp?: string
@@ -294,6 +298,14 @@ export const BUILT_IN_PROFILES: Record<EngineType, EngineProfile> = {
     baseCommand: 'cursor-agent',
     protocol: 'stream-json',
     capabilities: [],
+    permissionPolicy: 'auto',
+  },
+  'antigravity': {
+    engineType: 'antigravity',
+    name: 'Antigravity CLI',
+    baseCommand: 'agy',
+    protocol: 'stream-json',
+    capabilities: ['plan-mode'],
     permissionPolicy: 'auto',
   },
 }

@@ -140,7 +140,11 @@ describe('startup probe deep behavior', () => {
 
   test('a cold memory cache serves models from stored probe results without spawning the CLI', async () => {
     await saveProbeResults(
-      [{ engineType: 'codex', installed: true, authStatus: 'authenticated' }],
+      engineRegistry.getAll().map(({ engineType }) => ({
+        engineType,
+        installed: engineType === 'codex',
+        authStatus: engineType === 'codex' ? 'authenticated' : 'unknown',
+      })),
       { codex: [{ id: 'stored', name: 'Stored', isDefault: true }] },
     )
 

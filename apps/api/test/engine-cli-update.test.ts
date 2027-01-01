@@ -7,6 +7,8 @@ import { cacheDel } from '@/cache'
 import { getProbeResults, saveProbeResults } from '@/db/helpers'
 import { setCliUpdateRunner } from '@/engines/cli-update'
 import type { CliUpdateRunner } from '@/engines/cli-update'
+import { engineRegistry } from '@/engines/executors'
+import type { EngineAvailability } from '@/engines/types'
 import app from '@/app'
 import './setup'
 
@@ -40,10 +42,12 @@ const fakeRunner: CliUpdateRunner = async (argv, { onLine }) => {
 
 async function seedDiscovery() {
   await cacheDel('engines:available')
-  await saveProbeResults(
-    [{ engineType: 'claude-code', installed: true, version: '2.1.300', binaryPath: claudeBin, authStatus: 'authenticated' }],
-    {},
-  )
+  const engines = engineRegistry.getAll().map(({ engineType }): EngineAvailability => (
+    engineType === 'claude-code'
+      ? { engineType, installed: true, version: '2.1.300', binaryPath: claudeBin, authStatus: 'authenticated' }
+      : { engineType, installed: false, authStatus: 'unknown' }
+  ))
+  await saveProbeResults(engines, {})
 }
 
 const startUpdate = (engineType: string) => app.request(`http://localhost/api/engines/${engineType}/update`, { method: 'POST' })

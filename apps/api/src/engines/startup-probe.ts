@@ -64,6 +64,11 @@ export function probeBinariesMissing(engines: EngineAvailability[]): boolean {
   return engines.some(e => e.installed && !!e.binaryPath && !existsSync(e.binaryPath))
 }
 
+function probeNeedsRefresh(engines: EngineAvailability[]): boolean {
+  return probeBinariesMissing(engines)
+    || engineRegistry.getAll().some(executor => !engines.some(engine => engine.engineType === executor.engineType))
+}
+
 // Per-engine probe timeout (prevents a single engine from blocking the entire probe)
 const PER_ENGINE_TIMEOUT_MS = 15_000
 
@@ -234,11 +239,11 @@ export function __resetProbeInFlightForTests(): void {
 export async function getEngineDiscovery(): Promise<EngineDiscovery> {
   // 1. Memory cache
   const cached = await readFromCache()
-  if (cached && !probeBinariesMissing(cached.engines)) return cached
+  if (cached && !probeNeedsRefresh(cached.engines)) return cached
 
   // 2. DB (permanent — re-probed only on demand, see getProbeResults)
   const dbData = await getProbeResults()
-  if (dbData && !probeBinariesMissing(dbData.engines)) {
+  if (dbData && !probeNeedsRefresh(dbData.engines)) {
     logger.debug(
       {
         engines: dbData.engines.length,

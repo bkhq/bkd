@@ -31,7 +31,7 @@ if (!existsSync(testDir)) {
 // slot and touches the user's OAuth credentials. Every executor, the startup
 // probe and slash-command discovery spawn through these two helpers, so a
 // blocked spawn fails like a missing binary does in CI.
-const ENGINE_CLIS = new Set(['claude', 'codex', 'grok', 'cursor-agent', 'agent'])
+const ENGINE_CLIS = new Set(['claude', 'codex', 'grok', 'cursor-agent', 'agent', 'agy'])
 const ENGINE_PACKAGES = ['@anthropic-ai/claude-code', '@openai/codex']
 
 function assertNotEngineCli(argv: readonly string[]): void {

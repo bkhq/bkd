@@ -18,6 +18,7 @@ import {
 import { DISABLE_ASK_USER_KEY, SKIP_PERMISSIONS_KEY } from '@/engines/executors/claude/executor'
 import { DEFAULT_LOG_PAGE_SIZE, LOG_PAGE_SIZE_KEY } from '@/engines/issue/constants'
 import { refreshGlobalEnvCache } from '@/engines/safe-env'
+import { BUILT_IN_PROFILES } from '@/engines/types'
 import { getCachedCategorizedCommands } from '@/engines/issue/queries'
 import type { WriteFilterRule } from '@/engines/write-filter'
 import { DEFAULT_FILTER_RULES, WRITE_FILTER_RULES_KEY } from '@/engines/write-filter'
@@ -253,9 +254,8 @@ general.openapi(R.setServerInfo, async (c) => {
 
 // GET /api/settings/slash-commands?engine=claude-code
 general.openapi(R.getGlobalSlashCommands, async (c) => {
-  const validEngines = ['claude-code', 'codex', 'grok', 'cursor']
   const rawEngine = c.req.query('engine')
-  if (rawEngine && !validEngines.includes(rawEngine)) {
+  if (rawEngine && !Object.hasOwn(BUILT_IN_PROFILES, rawEngine)) {
     return c.json({ success: false as const, error: `Invalid engine type: ${rawEngine}` }, 400 as const)
   }
   const engine = rawEngine as import('@/engines/types').EngineType | undefined
