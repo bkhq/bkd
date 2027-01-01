@@ -7,6 +7,7 @@ import {
   issues as issuesTable,
   projects as projectsTable,
 } from '@/db/schema'
+import { AntigravityLogNormalizer } from '@/engines/executors/antigravity/normalize'
 import { ClaudeLogNormalizer } from '@/engines/executors/claude'
 import { CodexLogNormalizer } from '@/engines/executors/codex'
 import type { EngineContext } from '@/engines/issue/context'
@@ -297,12 +298,18 @@ describe('turn reopen', () => {
   })
 })
 
-async function replay(engine: 'claude-code' | 'codex') {
+const replayNormalizers = {
+  'claude-code': ClaudeLogNormalizer,
+  'codex': CodexLogNormalizer,
+  'antigravity': AntigravityLogNormalizer,
+}
+
+async function replay(engine: keyof typeof replayNormalizers) {
   const { id } = await createWorkingIssue(engine, engine)
   const managed = makeManaged(`replay-${id}`, id)
   managed.engineType = engine
   const ctx = makeCtx(managed.executionId, managed)
-  const parser = engine === 'codex' ? new CodexLogNormalizer() : new ClaudeLogNormalizer()
+  const parser = new replayNormalizers[engine]()
   const hooks = makeStreamHooks(ctx, id, managed.executionId)
   let onEntry: (entry: NormalizedLogEntry) => void
   registerFailureDetectStage(ctx, (callback) => {
@@ -437,6 +444,25 @@ describe('automatic turn continuation', () => {
     expect(sent).toEqual(['on exit'])
     expect(managed.settleHeldAt).toBeUndefined()
     expect(managed.settleTimer).toBeUndefined()
+    expect((await statusOf(id))?.statusId).toBe('working')
+  })
+
+  test('Antigravity sends a queued follow-up only after the CLI exits', async () => {
+    const { id, ctx, managed, feed, checkRunning } = await replay('antigravity')
+    managed.process.settleOnExit = true
+    const sent: string[] = []
+    ctx.followUpIssue = async (_, prompt) => {
+      sent.push(prompt)
+      return { executionId: 'replacement' }
+    }
+    await insertPendingMessage(id, 'send after exit')
+    await feed({ event: 'result', result: { status: 'SUCCESS', response: 'done' } })
+    await checkRunning()
+    expect(sent).toEqual([])
+
+    monitorCompletion(ctx, managed.executionId, id, 'antigravity', false)
+    await waitFor(async () => sent.length > 0, 1000)
+    expect(sent).toEqual(['send after exit'])
     expect((await statusOf(id))?.statusId).toBe('working')
   })
 

@@ -2,6 +2,7 @@ import type { CategorizedCommands } from '@bkd/shared'
 import { cacheDel } from '@/cache'
 import { getAppSetting, setAppSetting } from '@/db/helpers'
 import type { EngineType } from '@/engines/types'
+import { BUILT_IN_PROFILES } from '@/engines/types'
 import type { EngineContext } from './context'
 import type { LogQueryOpts, PaginatedLogResult } from './persistence/queries'
 import { getLogsFromDb } from './persistence/queries'
@@ -19,7 +20,7 @@ const EMPTY_CATEGORIZED: CategorizedCommands = {
 }
 
 /** All known engine types for cache loading. */
-const ALL_ENGINE_TYPES: EngineType[] = ['claude-code', 'codex', 'grok', 'cursor']
+const ALL_ENGINE_TYPES = Object.keys(BUILT_IN_PROFILES) as EngineType[]
 
 /** Per-engine in-memory cache for categorized commands from DB. */
 const cachedCommands = new Map<EngineType, CategorizedCommands>()

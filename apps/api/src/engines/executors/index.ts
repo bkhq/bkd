@@ -5,6 +5,7 @@ import type {
   EngineRegistry,
   EngineType,
 } from '@/engines/types'
+import { AntigravityExecutor } from './antigravity/executor'
 import { ClaudeCodeExecutor } from './claude'
 import { CodexExecutor } from './codex'
 import { CursorExecutor } from './cursor'
@@ -57,6 +58,7 @@ function createRegistry(): EngineRegistry {
   registry.register(new CodexExecutor())
   registry.register(new GrokExecutor())
   registry.register(new CursorExecutor())
+  registry.register(new AntigravityExecutor())
 
   return registry
 }

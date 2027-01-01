@@ -18,6 +18,7 @@ describe('engine CLIs are blocked in tests', () => {
       ['/usr/local/bin/codex', 'app-server'],
       ['grok', 'models'],
       ['cursor-agent', '--version'],
+      ['agy', '--version'],
       ['npx', '-y', '@anthropic-ai/claude-code'],
     ]) {
       expect(() => spawnNode(argv)).toThrow('engine CLI blocked in tests')

@@ -1,6 +1,6 @@
 # BKD - Task List
 
-> Updated: 2026-12-31
+> Updated: 2027-01-01
 
 ## Usage
 
@@ -210,3 +210,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261125-0752-models-no-live-probe Serve engine models from stored probe results instead of spawning the CLI**](20261125-0752-models-no-live-probe.md) `P1`
 - [x] [**20261125-2209-codex-models-spawn-error Skip the Codex model query when Codex is not installed, and report spawn failures**](20261125-2209-codex-models-spawn-error.md) `P2`
 - [x] [**20261229-2253-engine-turn-continuity Prevent premature review during Codex and Claude continuations**](20261229-2253-engine-turn-continuity.md) `P1`
+- [x] [**20270101-1136-antigravity-cli Support Antigravity CLI**](20270101-1136-antigravity-cli.md) `P2`

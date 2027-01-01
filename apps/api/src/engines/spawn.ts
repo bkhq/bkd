@@ -44,6 +44,8 @@ export interface StdinWriter {
 interface SpawnOptions {
   cwd?: string
   stdin?: 'pipe' | 'ignore'
+  /** Optional input for a one-shot process; stdin is closed after writing it. */
+  input?: string
   stdout?: 'pipe' | 'ignore'
   stderr?: 'pipe' | 'ignore'
   env?: Record<string, string | undefined>
@@ -71,7 +73,7 @@ export function spawnNode(
   const child = nodeSpawn(program!, args, {
     cwd: options?.cwd,
     stdio: [
-      options?.stdin ?? 'pipe',
+      options?.input !== undefined ? 'pipe' : options?.stdin ?? 'pipe',
       options?.stdout ?? 'pipe',
       options?.stderr ?? 'pipe',
     ],
@@ -81,6 +83,13 @@ export function spawnNode(
     // top-level process, which would orphan grandchildren.
     detached: options?.detached ?? true,
   })
+
+  if (options?.input !== undefined && child.stdin) {
+    // A CLI can exit before reading its input (for example, on auth failure).
+    // Its output and exit status report the failure.
+    child.stdin.on('error', () => {})
+    child.stdin.end(options.input)
+  }
 
   // Wrap stdin as StdinWriter (compatible with Bun FileSink interface)
   const stdin: StdinWriter = {

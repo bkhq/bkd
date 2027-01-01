@@ -3,11 +3,12 @@ import { getAppSetting, setAppSetting } from '@/db/helpers'
 import { logger } from '@/logger'
 import { engineRegistry } from './executors'
 import type { EngineAvailability, EngineModel, EngineProfile, EngineType } from './types'
+import { BUILT_IN_PROFILES } from './types'
 
 export const VIRTUAL_ENGINES_KEY = 'engine:virtualEngines'
 
 /** Reserved ids that cannot be used as a virtual engine id (real engine types). */
-const RESERVED_IDS = new Set<string>(['claude-code', 'codex', 'grok', 'cursor'])
+const RESERVED_IDS = new Set(Object.keys(BUILT_IN_PROFILES))
 
 const ID_PATTERN = /^[\w.\-:]{1,64}$/
 const ENV_KEY_PATTERN = /^[A-Z_]\w*$/i
