@@ -62,7 +62,7 @@ Get all engine settings: default engine, per-engine default models, and hidden m
 
 ## PATCH /api/engines/default-engine
 
-Set the global default engine. Accepts a real engine type (`claude-code`, `codex`, `grok`, `cursor`) or a configured virtual engine id; anything else returns `400`.
+Set the global default engine. Accepts a real engine type (`claude-code`, `codex`, `grok`, `cursor`, `antigravity`) or a configured virtual engine id; anything else returns `400`.
 
 **Request Body:** `{ defaultEngine: string }`
 

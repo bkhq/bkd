@@ -34,7 +34,7 @@ import { makeStreamHooks } from './turn-completion'
 async function saveExternalSessionId(
   issueId: string,
   spawned: SpawnedProcess,
-  externalSessionId: string,
+  externalSessionId: string | null,
 ): Promise<void> {
   try {
     await updateIssueSession(issueId, { externalSessionId })
@@ -110,11 +110,8 @@ export async function spawnWithSessionFallback(
       },
       spawnCtx,
     )
-    const finalSessionId = spawned.externalSessionId ?? externalSessionId
-    await saveExternalSessionId(issueId, spawned, finalSessionId)
-    if (!spawned.externalSessionId) {
-      spawned.externalSessionId = finalSessionId
-    }
+    if (spawned.externalSessionId === undefined) spawned.externalSessionId = externalSessionId
+    await saveExternalSessionId(issueId, spawned, spawned.externalSessionId)
     return spawned
   }
 }
@@ -150,13 +147,8 @@ export async function spawnFresh(
       issueId,
     },
   )
-  const finalSessionId = spawned.externalSessionId ?? externalSessionId
-  await saveExternalSessionId(issueId, spawned, finalSessionId)
-  // Ensure the returned object always carries the session ID so callers
-  // (e.g. managed.externalSessionId) don't end up with undefined.
-  if (!spawned.externalSessionId) {
-    spawned.externalSessionId = finalSessionId
-  }
+  if (spawned.externalSessionId === undefined) spawned.externalSessionId = externalSessionId
+  await saveExternalSessionId(issueId, spawned, spawned.externalSessionId)
   return spawned
 }
 

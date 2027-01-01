@@ -100,9 +100,10 @@ export function monitorCompletion(
         return
       }
 
-      // A clean exit can replace the final idle. Run the normal pending
-      // message flow once, after all buffered results have been consumed.
-      if (exitCode === 0 && hadHeldResult && !managed.lastInterruptAt) {
+      // Run the normal pending message flow after output drains for engines
+      // that exit each turn, or when a clean exit replaces the final idle.
+      const completedOnExit = managed.process.settleOnExit && !managed.logicalFailure
+      if (exitCode === 0 && (hadHeldResult || completedOnExit) && !managed.lastInterruptAt) {
         handleTurnCompleted(ctx, issueId, executionId)
       }
 

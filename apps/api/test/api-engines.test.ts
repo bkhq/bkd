@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { cacheDel } from '@/cache'
+import { saveProbeResults } from '@/db/helpers'
+import type { EngineAvailability } from '@/engines/types'
 import { expectError, expectSuccess, get, patch, post } from './helpers'
 /**
  * Engines API tests.
@@ -16,6 +19,23 @@ describe('GET /api/engines/available', () => {
     expect(Array.isArray(data.engines)).toBe(true)
     expect(typeof data.models).toBe('object')
   }, 30_000)
+})
+
+test('discovers Antigravity when an upgrade leaves an old engine list in the database', async () => {
+  const oldEngineTypes = ['claude-code', 'codex', 'grok', 'cursor'] as const
+  const oldEngines: EngineAvailability[] = oldEngineTypes.map(engineType => ({
+    engineType,
+    installed: false,
+    authStatus: 'unknown',
+  }))
+  await saveProbeResults(oldEngines, {})
+  await cacheDel('engines:available')
+
+  const result = await get<{ engines: EngineAvailability[] }>('/api/engines/available')
+  expect(expectSuccess(result).engines).toContainEqual(expect.objectContaining({
+    engineType: 'antigravity',
+    installed: false,
+  }))
 })
 
 describe('GET /api/engines/profiles', () => {

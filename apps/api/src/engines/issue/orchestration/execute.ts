@@ -95,7 +95,7 @@ export async function executeIssue(
 
     const normalizer = createLogNormalizer(executor)
     let spawned: SpawnedProcess | undefined
-    let finalExternalSessionId: string
+    let finalExternalSessionId: string | null
     try {
       if (issue.useWorktree) {
         worktreePath = await ensureWorktree(baseDir, issue.projectId, issueId)
@@ -120,7 +120,7 @@ export async function executeIssue(
       )
 
       // Allow executor to override the external session ID (e.g. Codex uses server-generated thread IDs)
-      finalExternalSessionId = spawned.externalSessionId ?? externalSessionId
+      finalExternalSessionId = spawned.externalSessionId === undefined ? externalSessionId : spawned.externalSessionId
       await updateIssueSession(issueId, {
         externalSessionId: finalExternalSessionId,
       })
@@ -136,7 +136,7 @@ export async function executeIssue(
         makeStreamHooks(ctx, issueId, executionId),
         worktreePath ? baseDir : undefined,
         workingDir,
-        finalExternalSessionId,
+        finalExternalSessionId ?? undefined,
         issue.keepAlive,
       )
     } catch (spawnError) {

@@ -49,6 +49,7 @@ export interface StreamCallbacks extends TurnStreamHooks {
   getManaged: () => ManagedProcess | undefined
   getTurnIndex: () => number
   onEntry: (entry: NormalizedLogEntry) => void
+  onExternalSessionId?: (id: string) => Promise<void>
   onStreamError: (error: unknown) => void
 }
 
@@ -87,6 +88,7 @@ export async function consumeStream(
         // Clear stall state if activity resumed (CLI recovered on its own or after interrupt)
         if (managed.stallDetectedAt) managed.stallDetectedAt = undefined
         if (managed.stallProbeAt) managed.stallProbeAt = undefined
+        if (rawEntry.metadata?.subtype === 'heartbeat') continue
         const turnIdx = callbacks.getTurnIndex()
 
         const entry: NormalizedLogEntry = {
@@ -139,9 +141,10 @@ export async function consumeStream(
         if (isTurnRestartEntry(entry)) callbacks.onTurnRestarted()
         if (entry.metadata?.subtype === 'thread_active') continue
 
+        if (entry.externalSessionId) await callbacks.onExternalSessionId?.(entry.externalSessionId)
         callbacks.onEntry(entry)
 
-        if (isTurnCompletionEntry(entry)) {
+        if (!managed.process?.settleOnExit && isTurnCompletionEntry(entry)) {
           const queued = entry.metadata?.queuedTurnCount
           callbacks.onTurnCompleted(typeof queued === 'number' ? queued : undefined)
         }

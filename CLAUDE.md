@@ -159,6 +159,10 @@ The most complex subsystem — bridges API routes and CLI-based AI agents.
   the legacy `cursor-agent` name is resolved: the `agent` name collides with grok's alias. Its normalizer is
   self-contained
 
+- `antigravity` — Antigravity CLI (`agy`), one NDJSON prompt over stdin per process. BKD saves the
+  conversation ID from the CLI's init event and passes it with `--conversation` on follow-up.
+  The process exits before BKD settles the turn or delivers queued input.
+
 Each engine has an executor in `executors/<name>/executor.ts` implementing `EngineExecutor` interface: `spawn`, `spawnFollowUp`, `cancel`, `getAvailability`, `getModels`, `normalizeLog`.
 
 **Key subsystems:**

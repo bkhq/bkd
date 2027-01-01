@@ -2,14 +2,14 @@
 
 AI-powered project management board. Create issues, assign them to AI coding agents, and watch them work in real time.
 
-BKD is a unified frontend for CLI-based coding agents — [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Grok Build and Cursor CLI. You manage a Kanban board; the agents write the code.
+BKD is a unified frontend for CLI-based coding agents — [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Grok Build, Cursor CLI, and [Antigravity CLI](https://antigravity.google/docs/cli). You manage a Kanban board; the agents write the code.
 
 [中文说明](README.zh-CN.md)
 
 ## Features
 
 - **Kanban Board** — Drag-and-drop issues across Todo / Working / Review / Done columns
-- **Multi-Agent** — Claude Code, OpenAI Codex, Grok Build and Cursor CLI as execution engines, plus virtual engines and custom models with their own environment
+- **Multi-Agent** — Claude Code, OpenAI Codex, Grok Build, Cursor CLI, and Antigravity CLI as execution engines, plus virtual engines and custom models with their own environment
 - **Real-time Chat** — Stream agent output as it runs; send follow-up messages mid-session
 - **File Manager** — Browse, edit, upload and search project and worktree files; review the agent's changes as diffs in the same place
 - **Messages** — Agents send decisions and notifications to an inbox; answer there or from Telegram, and the agent is woken with your answer
@@ -97,6 +97,15 @@ Requires `OPENAI_API_KEY` or `CODEX_API_KEY`, or authenticate via `codex` CLI.
 ### Grok Build and Cursor CLI
 
 Install the `grok` or `cursor-agent` CLI as its vendor documents and sign in with it. Both run headless and do not ask for approval: Grok runs with permissions bypassed, Cursor with `--force`.
+
+### Antigravity CLI
+
+Install [Antigravity CLI](https://antigravity.google/docs/cli) (`agy` 1.6 or later) and run
+`agy login` as the user running BKD. Verify the account can access its models with `agy models`,
+then choose **Antigravity CLI** in BKD. BKD probes the service's `PATH` and the standard per-user
+install paths. It runs Antigravity headlessly and resumes the same conversation for follow-ups.
+BKD's automatic policy uses Antigravity's accept-edits mode. Shell commands still follow
+Antigravity's configured permissions.
 
 > BKD detects installed agents on first start and when you re-probe engines in Settings. You can use any combination.
 
