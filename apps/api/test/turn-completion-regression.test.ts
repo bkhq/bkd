@@ -311,9 +311,13 @@ async function replay(engine: keyof typeof replayNormalizers) {
   const ctx = makeCtx(managed.executionId, managed)
   const parser = new replayNormalizers[engine]()
   const hooks = makeStreamHooks(ctx, id, managed.executionId)
+  const entries: NormalizedLogEntry[] = []
   let onEntry: (entry: NormalizedLogEntry) => void
   registerFailureDetectStage(ctx, (callback) => {
-    onEntry = entry => callback({ issueId: id, executionId: managed.executionId, entry, streaming: false })
+    onEntry = (entry) => {
+      entries.push(entry)
+      callback({ issueId: id, executionId: managed.executionId, entry, streaming: false })
+    }
     return () => {}
   })
   const feed = async (...frames: unknown[]) => {
@@ -339,7 +343,7 @@ async function replay(engine: keyof typeof replayNormalizers) {
     flushSettleTimer(ctx, managed)
     await waitFor(async () => (await statusOf(id))?.statusId === 'review', 1000)
   }
-  return { id, ctx, managed, feed, checkRunning, finish }
+  return { id, ctx, managed, entries, feed, checkRunning, finish }
 }
 
 const claudeState = (state: string) => ({ type: 'system', subtype: 'session_state_changed', state })
@@ -445,6 +449,25 @@ describe('automatic turn continuation', () => {
     expect(managed.settleHeldAt).toBeUndefined()
     expect(managed.settleTimer).toBeUndefined()
     expect((await statusOf(id))?.statusId).toBe('working')
+  })
+
+  test('Antigravity active steps refresh liveness without writing progress logs', async () => {
+    const { managed, entries, feed } = await replay('antigravity')
+    const stale = new Date(0)
+
+    for (const step_type of ['agent_response', 'tool']) {
+      managed.lastActivityAt = stale
+      managed.stallDetectedAt = stale
+      managed.stallProbeAt = stale
+      await feed({
+        event: 'step_update',
+        step_update: { step_index: 2, step_type, state: 'ACTIVE', text_delta: 'partial' },
+      })
+      expect(managed.lastActivityAt.getTime()).toBeGreaterThan(stale.getTime())
+      expect(managed.stallDetectedAt).toBeUndefined()
+      expect(managed.stallProbeAt).toBeUndefined()
+      expect(entries).toEqual([])
+    }
   })
 
   test('Antigravity sends a queued follow-up only after the CLI exits', async () => {

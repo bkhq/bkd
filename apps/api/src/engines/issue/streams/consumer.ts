@@ -88,6 +88,7 @@ export async function consumeStream(
         // Clear stall state if activity resumed (CLI recovered on its own or after interrupt)
         if (managed.stallDetectedAt) managed.stallDetectedAt = undefined
         if (managed.stallProbeAt) managed.stallProbeAt = undefined
+        if (rawEntry.metadata?.subtype === 'heartbeat') continue
         const turnIdx = callbacks.getTurnIndex()
 
         const entry: NormalizedLogEntry = {

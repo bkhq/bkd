@@ -34,3 +34,4 @@ The request authorized implementation and an upstream pull request.
 - `bun run check` passed with Bun 1.4.2.
 - A local CLI fixture exercised the issue API end to end, including discovery from a per-user install path, the generated conversation ID, queued resume, token usage, and an error before initialization.
 - Installed Antigravity CLI 1.6.7 passed executable and login discovery. A successful live model turn was unavailable because the account failed Google's eligibility check.
+- PR review follow-up: active response and tool steps refresh the stall timer without emitting partial chat logs. Regression tests verify both active step types.

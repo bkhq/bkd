@@ -94,16 +94,18 @@ export class AntigravityLogNormalizer {
   private parseStep(step: NonNullable<AntigravityEvent['step_update']>) {
     const index = step.step_index
     if (!Number.isInteger(index) || index === undefined) return null
-    const active = step.state === 'ACTIVE'
-    if (!active && step.usage) this.stepUsage.set(index, step.usage)
-    if (step.step_type === 'tool') return active ? null : parseTool(step)
+    if (step.state === 'ACTIVE') {
+      const delta = text(step.text_delta)
+      if (step.step_type === 'agent_response' && delta) {
+        this.pendingText.set(index, (this.pendingText.get(index) ?? '') + delta)
+      }
+      return { entryType: 'system-message' as const, content: '', metadata: { subtype: 'heartbeat' } }
+    }
+    if (step.usage) this.stepUsage.set(index, step.usage)
+    if (step.step_type === 'tool') return parseTool(step)
     if (step.step_type !== 'agent_response') return null
 
     const content = (this.pendingText.get(index) ?? '') + (text(step.text_delta) ?? '')
-    if (active) {
-      if (content) this.pendingText.set(index, content)
-      return null
-    }
     this.pendingText.delete(index)
     if (!content.trim()) return null
     this.sawAssistantText = true

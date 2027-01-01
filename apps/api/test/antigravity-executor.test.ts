@@ -24,7 +24,7 @@ describe('Antigravity NDJSON', () => {
     const init = adapter.parse('{"event":"init","conversation_id":"external-id","init":{"cwd":"/work"}}')
     expect(init).toMatchObject({ externalSessionId: 'external-id', metadata: { subtype: 'init', cwd: '/work' } })
     expect(adapter.parse('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":2,"state":"ACTIVE","text_delta":"Hello "}}'))
-      .toBeNull()
+      .toMatchObject({ metadata: { subtype: 'heartbeat' } })
     expect(adapter.parse('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":2,"state":"DONE","text_delta":"world"}}'))
       .toMatchObject({ entryType: 'assistant-message', content: 'Hello world' })
     const result = adapter.parse('{"event":"result","result":{"status":"SUCCESS","response":"Hello world","num_turns":1,"usage":{"input_tokens":10,"output_tokens":2}}}')
