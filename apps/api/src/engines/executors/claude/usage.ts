@@ -36,7 +36,7 @@ async function readAccessToken(): Promise<string | null> {
       ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
       { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', signal: AbortSignal.timeout(3_000) },
     )
-    const [output, exitCode] = await Promise.all([proc.stdout.text(), proc.exited])
+    const [output, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
     return exitCode === 0 ? parseAccessToken(JSON.parse(output)) : null
   } catch {
     logger.warn('claude_usage_read_keychain_failed')
