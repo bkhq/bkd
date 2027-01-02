@@ -11,16 +11,35 @@ function credentialsPath(): string {
   return join(home, '.claude', '.credentials.json')
 }
 
-/** Read the OAuth access token from the local Claude credentials file. */
-async function readAccessToken(): Promise<string | null> {
+function parseAccessToken(raw: unknown): string | null {
+  const token = (raw as { claudeAiOauth?: { accessToken?: unknown } } | null)?.claudeAiOauth?.accessToken
+  return typeof token === 'string' && token.length > 0 ? token : null
+}
+
+async function readFileAccessToken(): Promise<string | null> {
   const path = credentialsPath()
   if (!existsSync(path)) return null
   try {
-    const raw = await Bun.file(path).json()
-    const token = raw?.claudeAiOauth?.accessToken
-    return typeof token === 'string' && token.length > 0 ? token : null
-  } catch (error) {
-    logger.warn({ error }, 'claude_usage_read_credentials_failed')
+    return parseAccessToken(await Bun.file(path).json())
+  } catch {
+    logger.warn('claude_usage_read_credentials_failed')
+    return null
+  }
+}
+
+async function readAccessToken(): Promise<string | null> {
+  const fileToken = await readFileAccessToken()
+  if (fileToken || process.platform !== 'darwin') return fileToken
+
+  try {
+    const proc = Bun.spawn(
+      ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+      { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', signal: AbortSignal.timeout(3_000) },
+    )
+    const [output, exitCode] = await Promise.all([proc.stdout.text(), proc.exited])
+    return exitCode === 0 ? parseAccessToken(JSON.parse(output)) : null
+  } catch {
+    logger.warn('claude_usage_read_keychain_failed')
     return null
   }
 }
