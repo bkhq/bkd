@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,9 +6,13 @@ import { getClaudeUsage, parseModelWindows } from '@/engines/executors/claude/us
 
 /**
  * Offline degradation tests for the Claude usage proxy. Points HOME at an empty
- * temp dir so no real credentials are read and no network call is made.
+ * temp dir and stubs Keychain lookup and fetch so no real credentials are used.
  */
-describe('getClaudeUsage (offline degradation)', () => {
+describe('getClaudeUsage (offline)', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  const spawn = Bun.spawn
+  let keychain: ReturnType<typeof spyOn<typeof Bun, 'spawn'>>
+  let fetchUsage: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>>
   let tmpHome: string
   let prevHome: string | undefined
   let prevApiKey: string | undefined
@@ -19,9 +23,18 @@ describe('getClaudeUsage (offline degradation)', () => {
     tmpHome = mkdtempSync(join(tmpdir(), 'bkd-usage-'))
     process.env.HOME = tmpHome
     delete process.env.ANTHROPIC_API_KEY
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' })
+    keychain = spyOn(Bun, 'spawn').mockImplementation(() =>
+      spawn([process.execPath, '-e', 'process.exit(1)'], { stdout: 'pipe', stderr: 'ignore' }))
+    fetchUsage = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+      five_hour: { utilization: 7 },
+    }))
   })
 
   afterEach(() => {
+    fetchUsage.mockRestore()
+    keychain.mockRestore()
+    Object.defineProperty(process, 'platform', platform)
     if (prevHome === undefined) delete process.env.HOME
     else process.env.HOME = prevHome
     if (prevApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
@@ -40,6 +53,33 @@ describe('getClaudeUsage (offline degradation)', () => {
     const usage = await getClaudeUsage()
     expect(usage.available).toBe(false)
     expect(usage.reason).toBe('api_key_mode')
+  })
+
+  test('uses the macOS Keychain OAuth token when the file is missing', async () => {
+    keychain.mockImplementation(() => spawn(
+      [process.execPath, '-e', 'console.log(JSON.stringify({ claudeAiOauth: { accessToken: "keychain-test-token" } }))'],
+      { stdout: 'pipe', stderr: 'ignore' },
+    ))
+
+    expect(await getClaudeUsage()).toMatchObject({
+      available: true,
+      fiveHour: { usedPercentage: 7 },
+    })
+    expect(keychain).toHaveBeenCalledWith(
+      ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+      expect.objectContaining({ stdout: 'pipe', stderr: 'ignore' }),
+    )
+    expect(fetchUsage.mock.calls[0]?.[1]?.headers).toMatchObject({
+      Authorization: 'Bearer keychain-test-token',
+    })
+  })
+
+  test('does not run Keychain lookup on Linux', async () => {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
+
+    expect(await getClaudeUsage()).toEqual({ available: false, reason: 'no_credentials' })
+    expect(keychain).not.toHaveBeenCalled()
+    expect(fetchUsage).not.toHaveBeenCalled()
   })
 })
 
